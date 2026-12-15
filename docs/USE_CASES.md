@@ -4,18 +4,19 @@ All scenarios follow **Given / When / Then** format and enforce the core safety 
 
 ---
 
-## UC-01: Daily Phone Import (`_inbox/` → Archive)
+## UC-01: Multi-Source Batch Ingestion (`_inbox/` → `<ARCHIVE_ROOT>`)
 
 **Actor:** User  
-**Goal:** Organize newly transferred phone photos and videos into the canonical year/month/day structure.
+**Goal:** Replace manual XnView sorting/renaming and pre-sync cleanup when ingesting mixed dumps from family phones and external sources.
 
-- **Given** `_inbox/` contains new `.heic`, `.jpg`, and `.mov` files with valid capture timestamps (`DateTimeOriginal` / `CreationDate`)
+- **Given** `<STAGING_ROOT>/_inbox/` contains newly dumped `.heic`, `.jpg`, `.mov`, and `.mp4` files from multiple family phones and external shares, and `<ARCHIVE_ROOT>` is indexed read-only
 - **When** the user asks the agent to organize `_inbox/`
-- **Then** the agent runs a `Dry-Run` and presents a structured plan showing:
-  - Target paths `<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>`
-  - Both photos and videos placed in the same date folders
-  - Collision suffixes applied if multiple files share the exact same second
-- **And** only after user approval does the agent move/rename files and record a `batch_id` in the transaction log.
+- **Then** the agent runs all deduplication, quality/screenshot filtering, and date checks inside `<STAGING_ROOT>` **before** touching `<ARCHIVE_ROOT>`, and presents a `Dry-Run` plan showing:
+  - Approved clean media mapped to `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>` (photos and videos unified, collision suffixes applied)
+  - Duplicates (against both `_inbox/` and the existing `<ARCHIVE_ROOT>` index) routed to `_review/duplicates/` or `_review/variants/`
+  - Screenshots/clutter/low-quality shots routed to `_review/` so they never trigger Google Photos sync
+  - Items missing reliable dates routed to `_needs_date/`
+- **And** only after user approval does the agent execute the moves/renames and record a `batch_id` in the transaction log.
 
 ---
 
@@ -81,16 +82,16 @@ All scenarios follow **Given / When / Then** format and enforce the core safety 
 
 ---
 
-## UC-07: Legacy & No-EXIF Media Triage (`_needs_date/`)
+## UC-07: External & No-EXIF Media Date Correction (`_needs_date/`)
 
 **Actor:** User  
-**Goal:** Assign approximate dates to old scans, 8mm digitized films, or stripped messenger files.
+**Goal:** Assign capture dates to photos/videos from external sources (friends, holidays, social media) or legacy scans without reliable EXIF before archiving.
 
-- **Given** a file has no reliable EXIF or container capture date (e.g., `scan_042.avi` from 8mm film)
+- **Given** a file has no reliable EXIF or container capture date (e.g., an image received via messenger from a friend's party, or `scan_042.avi` from 8mm film)
 - **When** the agent processes the file
-- **Then** it routes the file to `_needs_date/` instead of guessing silently
-- **And** surfaces any available clues (folder name, file mtime, neighboring files, or VLM visual cues)
-- **And** once the user supplies/confirms an approximate date/time, the agent moves and renames it into `<YYYY>/<MM Місяць>/<YYYY-MM-DD>/`.
+- **Then** it routes the file to `<STAGING_ROOT>/_needs_date/` instead of guessing silently or placing it in `<ARCHIVE_ROOT>`
+- **And** surfaces any available clues (folder name, file mtime, neighboring batch timestamps, or VLM visual cues)
+- **And** once the user supplies/confirms the approximate date/time, the agent writes the timestamp back to file metadata (where format-supported), renames the file, and moves it into `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/`.
 
 ---
 

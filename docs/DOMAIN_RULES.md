@@ -4,9 +4,17 @@ This document defines the authoritative domain rules for the **Photo Library Org
 
 ---
 
-## 1. Archive Directory Structure
+## 1. Archive & Staging Directory Separation
 
-All curated family photos and videos live under `<LIBRARY_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/`.
+To protect cloud sync (Google Photos), the workspace strictly separates the **clean synced archive** from the **unsynced staging workspace**:
+
+- **`<ARCHIVE_ROOT>` (Synced to Google Photos):** Contains **only** curated, deduplicated, properly named year folders:
+  `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>`
+- **`<STAGING_ROOT>` (Excluded from Google Photos Sync):** Lives outside `<ARCHIVE_ROOT>` (e.g., sibling folder) and holds `_inbox/`, `_needs_date/`, and `_review/` so raw dumps, duplicates, screenshots, and un-dated items are never uploaded to Google Photos.
+
+**Pre-Sync Ordering Invariant:** All timestamp resolution, deduplication, quality filtering, and user approval happen inside `<STAGING_ROOT>` **before** approved files are moved into `<ARCHIVE_ROOT>`.
+
+### Canonical Archive Folder Format
 
 - **`<YYYY>`**: 4-digit year (e.g., `2026`).
 - **`<MM Місяць>`**: 2-digit zero-padded month + space + Ukrainian month name (Title Case):
@@ -14,7 +22,7 @@ All curated family photos and videos live under `<LIBRARY_ROOT>/<YYYY>/<MM Мі�
 - **`<YYYY-MM-DD>`**: ISO date folder (e.g., `2026-12-01`).
 
 **Example:**
-`2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).jpg`
+`<ARCHIVE_ROOT>/2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).jpg`
 
 ---
 
@@ -33,20 +41,20 @@ All curated family photos and videos live under `<LIBRARY_ROOT>/<YYYY>/<MM Мі�
 
 ---
 
-## 3. Global Quarantine & Review Folders
+## 3. Global Quarantine & Review Folders (`<STAGING_ROOT>`)
 
-Review and triage folders live at `<LIBRARY_ROOT>` (not inside individual date folders) so that:
+Review and triage folders live at `<STAGING_ROOT>` (outside `<ARCHIVE_ROOT>` and never inside individual date folders) so that:
 1. All items requiring human attention are centralized in one place.
-2. External sync tools (e.g., Google Photos Backup & Sync) can watch `<YYYY>/` while excluding `_inbox/`, `_needs_date/`, and `_review/`.
+2. Google Photos Backup & Sync watches `<ARCHIVE_ROOT>` only and never syncs raw imports, duplicates, or screenshots.
 
 | Folder | Purpose |
 | :--- | :--- |
-| `_inbox/` | Staging area for newly imported files awaiting organization |
-| `_needs_date/` | Files missing reliable capture timestamps (8mm scans, stripped messenger files) |
-| `_review/duplicates/` | Byte-exact, metadata-divergent, and non-selected burst frames |
-| `_review/variants/` | Resized, social-media re-encoded, or edited versions of an archived original |
-| `_review/low_quality/` | Blurry, severely over/underexposed, or badly framed photos |
-| `_review/screenshots/` | Screenshots, receipts, documents, and memes |
+| `<STAGING_ROOT>/_inbox/` | Staging area for multi-device / external media dumps awaiting processing |
+| `<STAGING_ROOT>/_needs_date/` | Files missing reliable capture timestamps (external shares, stripped social media, 8mm scans) |
+| `<STAGING_ROOT>/_review/duplicates/` | Byte-exact, metadata-divergent, and non-selected burst frames |
+| `<STAGING_ROOT>/_review/variants/` | Resized, social-media re-encoded, or edited versions of an archived original |
+| `<STAGING_ROOT>/_review/low_quality/` | Blurry, severely over/underexposed, or badly framed photos |
+| `<STAGING_ROOT>/_review/screenshots/` | Screenshots, receipts, documents, and memes |
 
 ---
 
@@ -58,9 +66,10 @@ When determining the capture date/time of a media file:
    - Videos: `QuickTime:CreationDate` / `Keys:CreationDate` → `MediaCreateDate` / `TrackCreateDate` (converted to local timezone when UTC offset is present).
 2. **Filename Pattern (Secondary / Validation):**
    - Recognize standard camera/phone/archive patterns (e.g., `2026-12-01 (19-02-11)`, `IMG_20261201_190211`, `PXL_20261201_190211000`, `VID_...`).
-3. **No Reliable Timestamp:**
+3. **No Reliable Timestamp & EXIF Write-Back:**
    - Do **not** blindly trust filesystem `mtime`/`ctime` (which is frequently reset during copy/transfer).
-   - Route to `_needs_date/` with candidate hints (folder name, filesystem date, neighboring files) for user confirmation.
+   - Route to `<STAGING_ROOT>/_needs_date/` with candidate hints (folder name, filesystem date, neighboring files) for user confirmation.
+   - Once the user supplies/confirms an approximate capture date/time, write the timestamp into file metadata (EXIF/XMP/QuickTime tags where supported) in addition to setting the canonical filename before moving into `<ARCHIVE_ROOT>`.
 
 ---
 

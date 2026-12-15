@@ -1,19 +1,20 @@
 # Product Requirements Document (PRD): Photo Library Organizer Agent
 
-**Status:** Draft v0.1  
+**Status:** Draft v0.2  
 **Target Environment:** macOS (Apple Silicon), Local-First  
-**Scale Target:** 100,000+ media objects (photos & videos, 2008–present)
+**Scale Target:** 100,000+ existing archive items (2008–present) + ongoing multi-source imports
 
 ---
 
 ## 1. Problem Statement & Vision
 
-Managing a multi-decade personal photo and video library (~100,000 files across smartphones, legacy digital cameras, digitized 8mm film, and messenger exports) is error-prone and time-consuming:
-1. **Metadata Fragility:** File creation/modification timestamps and EXIF tags are frequently lost or corrupted during copying, backups, and messenger transfers.
-2. **Library Bloat & Clutter:** Exact duplicates, metadata-divergent copies, social-media re-encodes/edits, burst series, blurry/badly framed shots, and utility clutter (screenshots, receipts, memes) pollute the archive and inflate cloud sync (e.g., Google Photos).
-3. **Hard-to-Assign Legacy Media:** Files without EXIF dates (e.g., digitized 8mm film, old scans) currently require tedious manual guesswork.
+Managing a multi-decade personal photo and video library (~100,000 files across family smartphones, external sources like friends/holidays/social media, legacy cameras, and digitized 8mm film) currently relies on a fragile, manual ingestion workflow:
+1. **Manual Staging & Metadata Fixes:** Photos/videos from multiple family devices and external sources are dumped into one folder; external/social-media files often have stripped or wrong timestamps that must be fixed manually while the event date is still fresh in memory.
+2. **Manual Tooling Steps:** Sorting into folders and batch renaming currently require multi-step manual runs in XnView (`Import and Sort` → `Batch Rename`), followed by manual inspection for duplicates and screenshots.
+3. **Google Photos Sync Pollution:** Because the target `<ARCHIVE_ROOT>` auto-syncs to Google Photos immediately, any duplicates, screenshots, or bad shots imported into `<ARCHIVE_ROOT>` are uploaded to Google Photos before manual cleanup can remove them.
+4. **Metadata Fragility:** File creation/modification timestamps and EXIF tags are frequently lost or corrupted during copying, backups, and messenger transfers.
 
-**Vision:** Build a **local-first, privacy-preserving AI Agent** that automates ingestion, deduplication, quality curation, and deterministic chronological organization of photos and videos—while keeping the user in full control via `Dry-Run` previews, explicit approvals, and reversible transactions.
+**Vision:** Build a **local-first, privacy-preserving AI Agent** that completely replaces manual ingestion into the existing archive—handling pre-sync filtering, deduplication against the existing catalog, date correction, and deterministic chronological filing—while keeping the user in full control via `Dry-Run` previews, explicit approvals, and reversible transactions.
 
 ---
 
@@ -36,19 +37,20 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 
 ## 3. Target User & Operating Model
 
-- **Primary User:** Library owner managing a 100k+ item family archive on macOS, importing batches from phones/cameras into an inbox and periodically auditing legacy folders.
+- **Primary User:** Library owner managing an existing 100k+ item family archive on macOS, whose immediate priority is automating ongoing multi-source imports (`_inbox/` → `<ARCHIVE_ROOT>`) before tackling historical archive cleanup.
+- **Sync Boundary:** `<ARCHIVE_ROOT>` (watched by Google Photos auto-sync) receives **only** curated, deduplicated, properly named media; `<STAGING_ROOT>` (`_inbox/`, `_needs_date/`, `_review/`) lives outside `<ARCHIVE_ROOT>` so unreviewed/quarantined files are never synced.
 - **Interface Model:** **Headless Core + Thin UI**
-  - **CLI:** High-throughput batch indexing, auditing, and scripted runs.
+  - **CLI:** High-throughput indexing, ingestion runs, and scripted workflows.
   - **Local Web UI (`localhost`):** Visual review of `Dry-Run` plans, side-by-side duplicate/burst comparison, `_needs_date/` triage, and one-click `Approve` / `Undo`.
 
 ---
 
 ## 4. Functional Requirements
 
-### FR-1: Ingestion & Incremental Indexing
-- Scan designated source directories (`_inbox/` or existing archive roots) incrementally.
+### FR-1: Ingestion & Incremental Read-Only Archive Indexing
+- Maintain a **read-only incremental index** of `<ARCHIVE_ROOT>` (100k+ existing files) in a local **Library Index** (SQLite/DuckDB)—storing file paths, SHA-256, perceptual hashes, and timestamps—so new imports are deduplicated and collision-checked against the existing catalog without modifying historical files.
+- Scan `_inbox/` inside `<STAGING_ROOT>` for newly dumped batches across family devices and external sources.
 - Support diverse legacy and modern formats: JPEG, HEIC/HEIF, PNG, RAW (CR2, NEF, ARW, DNG), TIFF, and videos (MOV, MP4, AVI, M4V, 3GP, MPG/MPEG).
-- Persist file inventory, hashes, extracted metadata, and processing state in a local **Library Index** (SQLite/DuckDB) to avoid re-processing unchanged files across 100k+ items.
 
 ### FR-2: Date Extraction & Filename Standardization
 - Resolve capture timestamp using a strict priority hierarchy (see [DOMAIN_RULES.md](DOMAIN_RULES.md)).
@@ -70,9 +72,9 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 - Detect blurry, severely underexposed/overexposed, and poorly framed images (e.g., cut-off heads, accidental pocket/floor shots) → `_review/low_quality/`.
 - Classify screenshots, receipts, documents, and memes → `_review/screenshots/`.
 
-### FR-6: Assisted No-EXIF Date Triage
-- For items in `_needs_date/`, extract candidate hints from parent folder names, filenames, neighboring files, and optional local VLM visual context (season, apparent age/event).
-- Allow the user to confirm or enter an approximate date/time, then apply standard renaming, folder placement, and optional EXIF write-back.
+### FR-6: Assisted Date Correction & EXIF Write-Back (`_needs_date/`)
+- For items in `_needs_date/` (especially external/friend/social-media shares or old scans without reliable capture timestamps), extract candidate hints from parent folder names, filenames, neighboring batch files, and optional local VLM visual context.
+- Allow the user to confirm or enter an approximate date/time, **write the resolved timestamp back to EXIF/metadata** (where format-supported) as well as the canonical filename, and move the file into `<ARCHIVE_ROOT>`.
 
 ### FR-7: Agent Orchestration, Memory & Guardrails
 - Natural-language task execution (e.g., *"Process new phone photos from `_inbox/`, keep edited variants for my review, and show me a dry-run plan"*).
@@ -94,6 +96,20 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 
 ## 6. Delivery Phases
 
-- **Phase 1 (MVP — Deterministic Core + Safety):** Incremental indexer, EXIF/video date extraction, collision-safe renaming, SHA-256 + perceptual duplicate detection, `Dry-Run` plan, transaction log + `Undo`, CLI.
-- **Phase 2 (Local AI Curation & Agent):** Local VLM integration for burst best-shot selection, bad framing/blur/screenshot classification, `_needs_date/` assistant, Agent/Executor with Guardrails & Preference Memory, Local Web UI for visual review.
-- **Phase 3 (Semantic Search & Discovery):** Local semantic/event/location search over the indexed archive as an independent complement to Google Photos.
+Delivery is strictly sequenced so the user stops manual daily ingestion first, before expanding to legacy cleanup or search:
+
+### Phase 1 — Automated Catalog Ingestion ("Stop Manual Updates")
+**Goal:** Replace manual XnView sorting/renaming, pre-sync duplicate/clutter checks, and manual date correction for all new incoming batches, ensuring only clean media enters `<ARCHIVE_ROOT>` (and Google Photos). Existing `<ARCHIVE_ROOT>` files are indexed **read-only** and never mutated.
+
+- **Milestone 1.1 — Deterministic Ingestion Core & Safety (Replaces XnView Import + Rename):**
+  - Read-only incremental indexer for the existing 100k+ `<ARCHIVE_ROOT>` (paths, SHA-256, perceptual hashes, timestamps).
+  - Pre-archive ingestion pipeline on `_inbox/`: EXIF/video timestamp resolution, collision-safe `<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>` naming, byte-exact & pixel-exact deduplication (within `_inbox/` and against `<ARCHIVE_ROOT>`), `_needs_date/` triage with EXIF write-back, `Dry-Run` plan, transaction log + `Undo`, CLI.
+- **Milestone 1.2 — Pre-Sync AI Curation, Agent Loop & Visual Review:**
+  - Local VLM filtering on `<STAGING_ROOT>` *before* files enter `<ARCHIVE_ROOT>`: screenshots/receipts/memes (`_review/screenshots/`), blurry/exposed/badly framed shots (`_review/low_quality/`), burst best-shot selection (`_review/duplicates/`), and resized/social-media variants (`_review/variants/`).
+  - Agent/Executor with Guardrails/Permissions and Episodic Preference Memory, plus a Local Web UI for side-by-side visual review and one-click approval before moving files into `<ARCHIVE_ROOT>`.
+
+### Phase 2 — Legacy Archive Audit & Cleanup (Existing 2008–Present Library)
+**Goal:** Apply the proven deduplication, quality curation, and assisted `_needs_date/` workflows (including digitized 8mm film) retrospectively across the existing 100,000+ item `<ARCHIVE_ROOT>`.
+
+### Phase 3 — Local Search & Discovery
+**Goal:** Provide local semantic, event, and location search over the indexed archive as an independent complement or alternative to Google Photos.
