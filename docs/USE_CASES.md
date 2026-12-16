@@ -87,10 +87,10 @@ All scenarios follow **Given / When / Then** format and enforce the core safety 
 **Actor:** User  
 **Goal:** Assign dates to media without reliable timestamps (external shares, legacy scans) and keep dozens/hundreds of approximate-date photos uniquely named and sorted from day to evening.
 
-- **Given** a batch of files in `<STAGING_ROOT>/_needs_date/` has no reliable capture timestamp (e.g., 50 photos from a *"Summer 2009"* event or `scan_042.avi` from 8mm film)
-- **When** the user supplies an approximate date (e.g., day or month/season)
+- **Given** a batch of files in `<STAGING_ROOT>/_needs_date/` has no reliable capture timestamp (e.g., 50 photos from *"July 2009"*, 1994 scans, or an event day without clock time)
+- **When** the user supplies an approximate precision (`year`, `month`, or `day`)
 - **Then** the agent orders the batch chronologically (morning/daytime → sunset/evening) using camera sequence cues and local VLM visual time-of-day analysis
-- **And** assigns unique, monotonically increasing synthetic `(<HH-MM-SS>)` timestamps, records `date_precision` + `original_sha256` in the Library Index, losslessly writes the resolved timestamps via `exiftool`, renames the files, and moves them into `<ARCHIVE_ROOT>` upon approval.
+- **And** assigns unique precision-matched identifiers (`<YYYY> (<NNNN>)`, `<YYYY-MM> (<NNNN>)`, or monotonic `<YYYY-MM-DD> (<HH-MM-SS>)` continuing past existing folder counters), records `date_precision` + `original_sha256` in the Library Index, losslessly writes matching monotonic anchor timestamps via `exiftool`, renames the files, and moves them into `<ARCHIVE_ROOT>` upon approval.
 
 ---
 

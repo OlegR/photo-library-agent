@@ -54,7 +54,7 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 
 ### FR-2: Date Extraction, Anomaly Detection & Filename Standardization
 - Resolve capture timestamp using the priority hierarchy and **two-tier anomaly detection** (hard epoch/invalid dates + soft batch-outlier/web-chaos checks; see [DOMAIN_RULES.md](DOMAIN_RULES.md)).
-- Compute target path `<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>` for both photos and videos.
+- Compute precision-matched target paths (`<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>`, or `<YYYY>/<MM Місяць>/<YYYY-MM> (<NNNN>).<ext>`, or `<YYYY>/<YYYY> (<NNNN>).<ext>`) for both photos and videos.
 - Handle timestamp collisions within the same second deterministically.
 - Route files with missing or suspect capture dates to the global `_needs_date/` queue.
 
@@ -75,7 +75,7 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 ### FR-6: Assisted Date Correction, Lossless EXIF Write-Back & Approximate Ordering (`_needs_date/`)
 - For items in `_needs_date/` (missing dates, bogus `1970`/epoch dates, camera clock drift, or web/event metadata chaos), extract candidate hints from parent folder names, filenames, neighboring batch timestamps, and local VLM visual context.
 - Support **Batch Time-Shift (`Δt`)** for correcting misconfigured camera clocks/timezones while preserving relative frame intervals.
-- For **approximate dates** shared across many files (e.g., *"Summer 2009"*), synthesize unique, monotonically increasing `(HH-MM-SS)` timestamps ordered from daytime to evening using sequence numbers and local VLM time-of-day cues.
+- For **approximate dates** shared across many files (e.g., year `1994`, month `2009/07 Липень`, or a day without clock time), order items chronologically from daytime to evening using sequence numbers and local VLM time-of-day cues, then assign unique monotonic `(HH-MM-SS)` timestamps or zero-padded counters `(NNNN)` with mirrored anchor EXIF timestamps.
 - **Losslessly write the confirmed timestamp back to file metadata via `exiftool`** (without pixel re-encoding) so Google Photos sorts accurately, while preserving `original_sha256`, `original_exif_date`, `pixel_hash`, and `date_precision` in the **Library Index** for future deduplication.
 
 ### FR-7: Agent Orchestration, Memory & Guardrails

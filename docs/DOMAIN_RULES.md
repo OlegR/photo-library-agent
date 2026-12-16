@@ -14,7 +14,15 @@ To protect cloud sync (Google Photos), the workspace strictly separates the **cl
 
 **Pre-Sync Ordering Invariant:** All timestamp resolution, deduplication, quality filtering, and user approval happen inside `<STAGING_ROOT>` **before** approved files are moved into `<ARCHIVE_ROOT>`.
 
-### Canonical Archive Folder Format
+### Canonical Archive Folder Format (Precision-Matched Depth)
+
+Folder depth strictly matches the known date precision—**no** ad-hoc season or text folders (e.g., never create `"2009 Літо"`):
+
+| Known Precision | Folder Path | Example |
+| :--- | :--- | :--- |
+| **Day known** (`exact`, `shifted_clock`, `day_approx`) | `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/` | `2026/12 Грудень/2026-12-01/` |
+| **Month known only** (`month_approx`) | `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/` | `2009/07 Липень/` |
+| **Year known only** (`year_approx`) | `<ARCHIVE_ROOT>/<YYYY>/` | `1994/` |
 
 - **`<YYYY>`**: 4-digit year (e.g., `2026`).
 - **`<MM Місяць>`**: 2-digit zero-padded month + space + Ukrainian month name (Title Case):
@@ -26,18 +34,26 @@ To protect cloud sync (Google Photos), the workspace strictly separates the **cl
 
 ---
 
-## 2. File Naming & Collision Rules
+## 2. File Naming & Collision Rules (Precision-Matched)
 
-- **Canonical Filename:** `<YYYY-MM-DD> (<HH-MM-SS>).<ext>`
-  - Uses 24-hour time (`HH`: `00`–`23`).
-  - Extension `<ext>` is preserved in lowercase (e.g., `.jpg`, `.heic`, `.mov`, `.mp4`).
+Extension `<ext>` is always preserved in lowercase (e.g., `.jpg`, `.heic`, `.mov`, `.mp4`), and 24-hour time (`HH`: `00`–`23`) is used when timestamps are present:
+
+| Known Precision | Target Filename | Example |
+| :--- | :--- | :--- |
+| **Day + Time known** (`exact`, `shifted_clock`) | `<YYYY-MM-DD> (<HH-MM-SS>).<ext>` | `2026-12-01 (19-02-11).jpg` |
+| **Day known, time unknown** (`day_approx`) | `<YYYY-MM-DD> (<HH-MM-SS>).<ext>` *(synthetic monotonic time ordered day → evening)* | `2026-12-01 (13-00-01).jpg` |
+| **Month known only** (`month_approx`) | `<YYYY-MM> (<NNNN>).<ext>` *(zero-padded chronological counter)* | `2009-07 (0001).jpg` |
+| **Year known only** (`year_approx`) | `<YYYY> (<NNNN>).<ext>` *(zero-padded chronological counter)* | `1994 (0001).jpg` |
+
 - **Same-Second Collision Rule:**
   - If two distinct non-duplicate files share the exact same `<YYYY-MM-DD> (<HH-MM-SS>)`, append a zero-padded sequence suffix:
     - First file: `2026-12-01 (19-02-11).jpg`
     - Second file: `2026-12-01 (19-02-11)_01.jpg`
     - Third file: `2026-12-01 (19-02-11)_02.jpg`
+- **Counter Continuity Rule (`month_approx` / `year_approx`):**
+  - Before assigning `<NNNN>`, inspect existing files in the target folder (via the **Library Index**) and start at `max_existing_counter + 1` so new batches never collide with earlier imports.
 - **Photos & Videos Unified Rule:**
-  - Videos (`.mov`, `.mp4`, `.avi`, `.m4v`, etc.) follow the **exact same** folder and filename rules as photos and are stored in the same `<YYYY-MM-DD>/` folder.
+  - Videos (`.mov`, `.mp4`, `.avi`, `.m4v`, etc.) follow the **exact same** precision-matched folder and filename rules as photos and are stored in the same target folder.
 
 ---
 
@@ -87,9 +103,12 @@ Because Google Photos sorts media by internal EXIF/QuickTime metadata rather tha
 - **Batch Time-Shift (`Δt`):** For camera clock drift or wrong timezones across a group of shots, the user can apply a relative offset `Δt` (e.g., `+5 years` or `+2 hours`), preserving exact relative seconds between frames.
 
 ### 4.4 Approximate Dates & Chronological Synthesis
-When dozens or hundreds of files share an approximate date (e.g., *"Summer 2009"* or an event day without clock time):
-- **Unique Monotonic Timestamps:** Each file receives a unique, monotonically increasing synthetic `(<HH-MM-SS>)` timestamp (also written back via `exiftool`) rather than sharing a single flat timestamp, preventing collisions and guaranteeing deterministic sorting across Finder, XnView, and Google Photos.
-- **Time-of-Day & Sequence Ordering:** Ordering within an approximate date combines:
+When dozens or hundreds of files share an approximate date (e.g., July 2009, year 1994, or an event day without clock time):
+- **Unique Monotonic Identifiers & Mirrored EXIF:**
+  - First, order all items in the group chronologically (see below).
+  - For `day_approx`: assign unique monotonically increasing synthetic `(<HH-MM-SS>)` timestamps and mirror them in EXIF via `exiftool`.
+  - For `month_approx` / `year_approx`: assign zero-padded chronological counters `(<NNNN>)` starting after any existing files in that target folder, and write valid anchor EXIF dates (`YYYY:MM:01` or `YYYY:01:01`) with matching monotonically increasing synthetic times (`09:00:01`, `09:00:02`, ...) via `exiftool` so Google Photos sorts in the exact same order.
+- **Time-of-Day & Sequence Ordering:** Ordering within an approximate batch combines:
   1. Preserved relative cues (camera sequence numbers like `IMG_0012` → `IMG_0013`, or relative time deltas when only the date was wrong).
   2. Visual content analysis (local VLM estimating time of day—morning, midday, golden hour/sunset, evening, night—and scene progression) so morning/daytime shots sort before evening shots.
   3. Optional manual reorder in the review UI before final commit to `<ARCHIVE_ROOT>`.
