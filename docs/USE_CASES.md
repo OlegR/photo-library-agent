@@ -82,16 +82,15 @@ All scenarios follow **Given / When / Then** format and enforce the core safety 
 
 ---
 
-## UC-07: External & No-EXIF Media Date Correction (`_needs_date/`)
+## UC-07: Missing & Approximate Date Correction (`_needs_date/`)
 
 **Actor:** User  
-**Goal:** Assign capture dates to photos/videos from external sources (friends, holidays, social media) or legacy scans without reliable EXIF before archiving.
+**Goal:** Assign dates to media without reliable timestamps (external shares, legacy scans) and keep dozens/hundreds of approximate-date photos uniquely named and sorted from day to evening.
 
-- **Given** a file has no reliable EXIF or container capture date (e.g., an image received via messenger from a friend's party, or `scan_042.avi` from 8mm film)
-- **When** the agent processes the file
-- **Then** it routes the file to `<STAGING_ROOT>/_needs_date/` instead of guessing silently or placing it in `<ARCHIVE_ROOT>`
-- **And** surfaces any available clues (folder name, file mtime, neighboring batch timestamps, or VLM visual cues)
-- **And** once the user supplies/confirms the approximate date/time, the agent writes the timestamp back to file metadata (where format-supported), renames the file, and moves it into `<ARCHIVE_ROOT>/<YYYY>/<MM Місяць>/<YYYY-MM-DD>/`.
+- **Given** a batch of files in `<STAGING_ROOT>/_needs_date/` has no reliable capture timestamp (e.g., 50 photos from a *"Summer 2009"* event or `scan_042.avi` from 8mm film)
+- **When** the user supplies an approximate date (e.g., day or month/season)
+- **Then** the agent orders the batch chronologically (morning/daytime → sunset/evening) using camera sequence cues and local VLM visual time-of-day analysis
+- **And** assigns unique, monotonically increasing synthetic `(<HH-MM-SS>)` timestamps, records `date_precision` + `original_sha256` in the Library Index, losslessly writes the resolved timestamps via `exiftool`, renames the files, and moves them into `<ARCHIVE_ROOT>` upon approval.
 
 ---
 
@@ -102,4 +101,17 @@ All scenarios follow **Given / When / Then** format and enforce the core safety 
 
 - **Given** a completed organization batch (`batch_id = B-20261215-01`)
 - **When** the user triggers `Undo` for that batch
-- **Then** the executor reverses all file moves/renames in reverse chronological order using the transaction log, restoring original paths and filenames.
+- **Then** the executor reverses all file moves/renames and EXIF metadata writes in reverse chronological order using the transaction log, restoring original paths, filenames, and prior metadata.
+
+---
+
+## UC-09: Bogus EXIF, Camera Clock Drift & Web Metadata Chaos
+
+**Actor:** User  
+**Goal:** Catch corrupted/epoch dates (`1970-01-01`), misconfigured photographer camera clocks, and chaotic web-event metadata before they enter `<ARCHIVE_ROOT>` and Google Photos.
+
+- **Given** `_inbox/` contains 80 photos from a December 2026 event, plus 15 photos from a guest's camera whose EXIF says `1970-01-01` or `2019-03-14`, and 10 web-downloaded event photos with conflicting tags
+- **When** the timestamp validator runs two-tier anomaly detection
+- **Then** the `1970-01-01` files (hard anomaly) and the `2019-03-14` / conflicting-tag files (soft batch-outlier anomaly) are flagged and routed to `_needs_date/` instead of entering `<ARCHIVE_ROOT>`
+- **And** for the guest camera's drifted clock, the user can apply a **Batch Time-Shift (`Δt`)** that preserves exact relative seconds between shots
+- **And** upon approval, the agent writes corrected EXIF losslessly via `exiftool` while storing `original_sha256` and `original_exif_date` in the Library Index so future re-imports of the unedited source file are still recognized as duplicates.

@@ -50,7 +50,7 @@ Review and triage folders live at `<STAGING_ROOT>` (outside `<ARCHIVE_ROOT>` and
 | Folder | Purpose |
 | :--- | :--- |
 | `<STAGING_ROOT>/_inbox/` | Staging area for multi-device / external media dumps awaiting processing |
-| `<STAGING_ROOT>/_needs_date/` | Files missing reliable capture timestamps (external shares, stripped social media, 8mm scans) |
+| `<STAGING_ROOT>/_needs_date/` | Files missing reliable capture timestamps OR flagged with hard/soft date anomalies (e.g., `1970`, camera clock drift, web chaos, 8mm scans) |
 | `<STAGING_ROOT>/_review/duplicates/` | Byte-exact, metadata-divergent, and non-selected burst frames |
 | `<STAGING_ROOT>/_review/variants/` | Resized, social-media re-encoded, or edited versions of an archived original |
 | `<STAGING_ROOT>/_review/low_quality/` | Blurry, severely over/underexposed, or badly framed photos |
@@ -58,18 +58,41 @@ Review and triage folders live at `<STAGING_ROOT>` (outside `<ARCHIVE_ROOT>` and
 
 ---
 
-## 4. Capture Timestamp Priority Hierarchy
+## 4. Capture Timestamp Resolution, Anomaly Detection & Write-Back
 
+### 4.1 Extraction Priority
 When determining the capture date/time of a media file:
 1. **EXIF / Container Capture Date:**
    - Photos: `EXIF:DateTimeOriginal` → `EXIF:CreateDate` → `XMP:DateCreated`.
    - Videos: `QuickTime:CreationDate` / `Keys:CreationDate` → `MediaCreateDate` / `TrackCreateDate` (converted to local timezone when UTC offset is present).
 2. **Filename Pattern (Secondary / Validation):**
    - Recognize standard camera/phone/archive patterns (e.g., `2026-12-01 (19-02-11)`, `IMG_20261201_190211`, `PXL_20261201_190211000`, `VID_...`).
-3. **No Reliable Timestamp & EXIF Write-Back:**
-   - Do **not** blindly trust filesystem `mtime`/`ctime` (which is frequently reset during copy/transfer).
-   - Route to `<STAGING_ROOT>/_needs_date/` with candidate hints (folder name, filesystem date, neighboring files) for user confirmation.
-   - Once the user supplies/confirms an approximate capture date/time, write the timestamp into file metadata (EXIF/XMP/QuickTime tags where supported) in addition to setting the canonical filename before moving into `<ARCHIVE_ROOT>`.
+3. **Untrusted Filesystem Dates:**
+   - Never blindly trust filesystem `mtime`/`ctime` (frequently reset during copying/transfers).
+
+### 4.2 Two-Tier Timestamp Anomaly Detection
+Existing EXIF tags are **not** trusted unconditionally. Every file passes two validation tiers before entering `<ARCHIVE_ROOT>`:
+- **Tier 1 — Hard Anomalies (Auto-route to `_needs_date/`):**
+  - Null/zeroed timestamps (`0000:00:00 00:00:00`).
+  - Known epoch/factory-reset dates (`1970-01-01`, `1904-01-01`, `1980-01-01`, `2000-01-01`).
+  - Future dates (`> current_timestamp + 24h`) or pre-digital dates (`< 1995-01-01`, unless explicitly tagged as an analog/8mm scan).
+- **Tier 2 — Soft / Contextual Anomalies (Flag `suspect_date` for user confirmation):**
+  - *Batch Outliers:* Files from a specific camera/device whose timestamps diverge sharply from the rest of the same import/event batch (e.g., wrong year or timezone offset due to unset camera clock).
+  - *Metadata Chaos / Tag Conflict:* Severe mismatch between `DateTimeOriginal`, `CreateDate`, and filename timestamp, or web/social-media export signatures (`Make`/`Model` stripped) with inconsistent timestamps.
+
+### 4.3 Lossless EXIF Write-Back, Provenance & Batch Time-Shift
+Because Google Photos sorts media by internal EXIF/QuickTime metadata rather than filenames:
+- **Lossless Write-Back:** When the user confirms or assigns a corrected timestamp, the agent writes the resolved timestamp losslessly into file metadata via `exiftool` (no pixel re-encoding) alongside setting the canonical filename.
+- **Provenance Preservation:** Before modifying metadata, the **Library Index** records `original_sha256`, `original_exif_date`, `pixel_hash`, and `date_precision` (`exact`, `shifted_clock`, `day_approx`, `month_approx`, `year_approx`). This ensures future re-imports of the unmodified source file are still caught as duplicates.
+- **Batch Time-Shift (`Δt`):** For camera clock drift or wrong timezones across a group of shots, the user can apply a relative offset `Δt` (e.g., `+5 years` or `+2 hours`), preserving exact relative seconds between frames.
+
+### 4.4 Approximate Dates & Chronological Synthesis
+When dozens or hundreds of files share an approximate date (e.g., *"Summer 2009"* or an event day without clock time):
+- **Unique Monotonic Timestamps:** Each file receives a unique, monotonically increasing synthetic `(<HH-MM-SS>)` timestamp (also written back via `exiftool`) rather than sharing a single flat timestamp, preventing collisions and guaranteeing deterministic sorting across Finder, XnView, and Google Photos.
+- **Time-of-Day & Sequence Ordering:** Ordering within an approximate date combines:
+  1. Preserved relative cues (camera sequence numbers like `IMG_0012` → `IMG_0013`, or relative time deltas when only the date was wrong).
+  2. Visual content analysis (local VLM estimating time of day—morning, midday, golden hour/sunset, evening, night—and scene progression) so morning/daytime shots sort before evening shots.
+  3. Optional manual reorder in the review UI before final commit to `<ARCHIVE_ROOT>`.
 
 ---
 

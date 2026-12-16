@@ -52,11 +52,11 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 - Scan `_inbox/` inside `<STAGING_ROOT>` for newly dumped batches across family devices and external sources.
 - Support diverse legacy and modern formats: JPEG, HEIC/HEIF, PNG, RAW (CR2, NEF, ARW, DNG), TIFF, and videos (MOV, MP4, AVI, M4V, 3GP, MPG/MPEG).
 
-### FR-2: Date Extraction & Filename Standardization
-- Resolve capture timestamp using a strict priority hierarchy (see [DOMAIN_RULES.md](DOMAIN_RULES.md)).
+### FR-2: Date Extraction, Anomaly Detection & Filename Standardization
+- Resolve capture timestamp using the priority hierarchy and **two-tier anomaly detection** (hard epoch/invalid dates + soft batch-outlier/web-chaos checks; see [DOMAIN_RULES.md](DOMAIN_RULES.md)).
 - Compute target path `<YYYY>/<MM Місяць>/<YYYY-MM-DD>/<YYYY-MM-DD> (<HH-MM-SS>).<ext>` for both photos and videos.
 - Handle timestamp collisions within the same second deterministically.
-- Route files with no reliable capture date to the global `_needs_date/` queue.
+- Route files with missing or suspect capture dates to the global `_needs_date/` queue.
 
 ### FR-3: Multi-Tier Duplicate & Variant Detection
 - **Byte-Exact Duplicates:** Identical SHA-256 hash.
@@ -72,9 +72,11 @@ Managing a multi-decade personal photo and video library (~100,000 files across 
 - Detect blurry, severely underexposed/overexposed, and poorly framed images (e.g., cut-off heads, accidental pocket/floor shots) → `_review/low_quality/`.
 - Classify screenshots, receipts, documents, and memes → `_review/screenshots/`.
 
-### FR-6: Assisted Date Correction & EXIF Write-Back (`_needs_date/`)
-- For items in `_needs_date/` (especially external/friend/social-media shares or old scans without reliable capture timestamps), extract candidate hints from parent folder names, filenames, neighboring batch files, and optional local VLM visual context.
-- Allow the user to confirm or enter an approximate date/time, **write the resolved timestamp back to EXIF/metadata** (where format-supported) as well as the canonical filename, and move the file into `<ARCHIVE_ROOT>`.
+### FR-6: Assisted Date Correction, Lossless EXIF Write-Back & Approximate Ordering (`_needs_date/`)
+- For items in `_needs_date/` (missing dates, bogus `1970`/epoch dates, camera clock drift, or web/event metadata chaos), extract candidate hints from parent folder names, filenames, neighboring batch timestamps, and local VLM visual context.
+- Support **Batch Time-Shift (`Δt`)** for correcting misconfigured camera clocks/timezones while preserving relative frame intervals.
+- For **approximate dates** shared across many files (e.g., *"Summer 2009"*), synthesize unique, monotonically increasing `(HH-MM-SS)` timestamps ordered from daytime to evening using sequence numbers and local VLM time-of-day cues.
+- **Losslessly write the confirmed timestamp back to file metadata via `exiftool`** (without pixel re-encoding) so Google Photos sorts accurately, while preserving `original_sha256`, `original_exif_date`, `pixel_hash`, and `date_precision` in the **Library Index** for future deduplication.
 
 ### FR-7: Agent Orchestration, Memory & Guardrails
 - Natural-language task execution (e.g., *"Process new phone photos from `_inbox/`, keep edited variants for my review, and show me a dry-run plan"*).
