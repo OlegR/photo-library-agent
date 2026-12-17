@@ -3,6 +3,7 @@
 This repository uses **Agent-Driven SDLC** with **Living Specs as Code**.
 
 ## Canonical Artifact Layout
+- `docs/HANDOFF.md` — Living handoff snapshot and Project Conversation Registry (single rewritten handoff file; no historical handoff archive).
 - `docs/requirements/` — Business & domain specs:
   - `intent_baseline.md` — Versioned stakeholder intent snapshot (never alter silently).
   - `domain_rules.md` — Authoritative domain invariants, folder/file conventions, and rules.
@@ -29,3 +30,9 @@ This repository uses **Agent-Driven SDLC** with **Living Specs as Code**.
    - **Safe Conservative Default / `ACCEPTED_RISK` Escape Hatch:** If 2nd/3rd-order ambiguities remain once the round cap is hit (or HITL is halted), the Orchestrator resolves them conservatively (preferring zero data loss and sync protection) as documented defaults (`ACCEPTED` under Stop-Rule approval, `ACCEPTED_RISK`, or `DEFERRED_TO_TECH_SPEC`) in `decision_log.md` without launching another audit loop.
    - **Diminishing Returns Guard:** Halt spec expansion immediately if newly reported defects arise exclusively from cross-interactions of prior audit fixes rather than core stakeholder intent.
    - **Code & Eval Verification Pivot:** Once core safety invariants and primary User Flows (`UC-*`) are baselined, verify remaining subtle interactions empirically via `docs/architecture/` (`EVALS.md` & tests) during milestone implementation rather than paper iterations.
+5. **Session Closure, Metrics & Handoff Protocol:**
+   - When the user says **«Закінчуємо цей діалог/задачу/фазу і переходимо до <назва>»** (or asks to hand off into a new conversation), execute `.agents/skills/handoff-session/SKILL.md`:
+     1. Run Git & HITL pre-flight check (`git status` clean, pending phase work committed/pushed).
+     2. Collect session timeline & token metrics via `.agents/skills/handoff-session/scripts/collect_metrics.py` and write them **only** to Google Sheet `Photo Library Agent - Session Metrics` (`1bo_8JGebNFm5vpbEcFY7cPXtqnC9oi61sEODIzp8SUA`: `Summary` tab + one dedicated sheet tab per dialog)—**never commit time/token metrics logs into Git**.
+     3. Update living `docs/HANDOFF.md` (append one row to **Conversation Registry** and overwrite **Current Handoff Snapshot** + Mandatory Read Set) and commit/push `docs/HANDOFF.md`.
+     4. Automatically create the next conversation for `<назва>` via Antigravity `ConversationService/CreateConversation` (using the `conversations` skill) with `projectId`, title, and starter prompt pointing to `GEMINI.md`, `docs/HANDOFF.md`, and `[Previous](conversation://<id>)`.
