@@ -16,7 +16,7 @@ This repository uses **Agent-Driven SDLC** with **Living Specs as Code**.
 
 ## Mandatory Workflows & Rules
 
-1. **Git Workflow:** Follow `docs/GIT_WORKFLOW.md` (GitHub Flow + Conventional Commits; never commit personal media or local DBs).
+1. **Git Workflow (`gh` CLI + GitHub Flow):** Follow `docs/GIT_WORKFLOW.md` (`gh` handles PR creation, branch cleanup, and gated/handoff squash-merges into `main`; Conventional Commits; wait for `"merge"` during active milestones, auto-merge at `handoff-session`; never commit personal media or local DBs).
 2. **Anti-Drift / Delta Rule:** Once requirements are baselined, evolve specifications through Change Requests (`docs/changes/CR-XXX.md`) and versioned amendments to `intent_baseline.md` + `decision_log.md` rather than rewriting from scratch.
 3. **Isolated Adversarial Requirements Audit Gate:**
    - When the user says **«Вимоги готові, тестуємо їх»** (or asks to verify/audit requirements or a Change Request), the primary agent (Orchestrator) **MUST NOT** perform the audit itself.
@@ -34,5 +34,5 @@ This repository uses **Agent-Driven SDLC** with **Living Specs as Code**.
    - When the user says **«Закінчуємо цей діалог/задачу/фазу і переходимо до <назва>»** (or asks to hand off into a new conversation), execute `.agents/skills/handoff-session/SKILL.md`:
      1. Run Git & HITL pre-flight check (`git status` clean, pending phase work committed/pushed).
      2. Collect session timeline & token metrics via `.agents/skills/handoff-session/scripts/collect_metrics.py` and write them **only** to Google Sheet `Photo Library Agent - Session Metrics` (`1bo_8JGebNFm5vpbEcFY7cPXtqnC9oi61sEODIzp8SUA`: `Summary` tab + one dedicated sheet tab per dialog)—**never commit time/token metrics logs into Git**.
-     3. Update living `docs/HANDOFF.md` (append one row to **Conversation Registry** and overwrite **Current Handoff Snapshot** + Mandatory Read Set) and commit/push `docs/HANDOFF.md`.
+     3. Update living `docs/HANDOFF.md` (append one row to **Conversation Registry** and overwrite **Current Handoff Snapshot** + Mandatory Read Set), commit/push `docs/HANDOFF.md`, ensure the phase PR into `main` exists (`gh pr create`), squash-merge it (`gh pr merge --squash --delete-branch`), update local `main`, and prune obsolete merged branches.
      4. Automatically create the next conversation for `<назва>` via Antigravity `ConversationService/CreateConversation` (using the `conversations` skill) with `projectId`, title, and starter prompt pointing to `GEMINI.md`, `docs/HANDOFF.md`, and `[Previous](conversation://<id>)`.

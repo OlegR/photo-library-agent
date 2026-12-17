@@ -37,15 +37,16 @@ Follow this protocol strictly when closing the current conversation/phase and tr
    - Batch-write details + append summary row:
      `gsheets mutate batch 1bo_8JGebNFm5vpbEcFY7cPXtqnC9oi61sEODIzp8SUA -f "<ARTIFACT_DIR>/scratch/metrics_<SESSION_CODE>.json"`
 
-4. **Update Living `docs/HANDOFF.md` & Push to GitHub:**
+4. **Update Living `docs/HANDOFF.md`, Push & Merge Phase PR (`gh` CLI):**
    - **Append 1 row** to the **Conversation Registry (`Лістинг діалогів проєкту`)** table in `docs/HANDOFF.md`:
      `Session Code | Phase / Dialog Title | Link (conversation://<id>) | One-Sentence Summary | Metrics Sheet Tab`
    - **Overwrite** the **Current Handoff Snapshot** section with:
-     - Current Git state (branch, commit SHA, PR link or `main` status)
+     - Current Git state (target `main` state / phase PR summary)
      - Summary of completed deliverables & active decision range (`DEC-*`)
      - **Mandatory Read Set** (exact files the next conversation must read first)
      - **Next Objective:** clear scope for `<NEXT_TASK_OR_PHASE>`
    - Stage, commit (`docs(handoff): close <SESSION_CODE> and hand off to <NEXT_PHASE>`), and push `docs/HANDOFF.md` cleanly.
+   - Ensure the phase Pull Request into `main` exists (`gh pr create` using `.github/pull_request_template.md` if missing), squash-merge it (`gh pr merge --squash --delete-branch`), update local `main` (`git checkout main && git pull`), and prune obsolete merged branches (`BypassSandbox: true` only for network/`gh`/`.git` writes after sandboxed attempt).
 
 5. **Create the Next Conversation (`conversations` skill):**
    - Inspect `.gemini/antigravity/builtin/skills/conversations/SKILL.md` syntax and call `POST http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation` (try sandboxed first; retry with `BypassSandbox: true` and identical `toolSummary` if sandbox blocks localhost port):
