@@ -31,13 +31,15 @@ Examples:
 - `feat(indexer): extract EXIF DateTimeOriginal for HEIC and MOV`
 - `fix(guardrails): block non-sandboxed delete operations`
 
-## 3. Pull Request Lifecycle
+## 3. Pull Request Lifecycle (`gh` CLI Automation + Gated Merge)
 
 1. Create a branch from up-to-date `main`.
 2. Make focused changes; keep specs (`docs/`) in sync with behavior changes.
-3. Push the branch and open a Pull Request using `.github/pull_request_template.md`.
+3. **Autonomous Agent Git Actions:** Push the branch, open a Pull Request via `gh pr create` using `.github/pull_request_template.md`, and clean up obsolete merged branches.
 4. Verify checks (tests/linters when configured) and review the diff.
-5. **Squash and merge** (preferred) into `main` and delete the source branch.
+5. **Merge Gate (`Squash and merge` → `main`):**
+   - **During active coding / milestones:** Wait for stakeholder `"merge"` confirmation before running `gh pr merge --squash --delete-branch`.
+   - **During phase handoff (`handoff-session`):** Automatically merge the completed phase PR into `main` (`gh pr merge --squash --delete-branch`) and fast-forward local `main` (`git checkout main && git pull`) so the next phase/conversation starts from clean `main`.
 
 ## 4. Recommended GitHub Branch Protection (`main`)
 
