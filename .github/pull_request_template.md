@@ -4,8 +4,9 @@
 
 ## Related Specs / Docs
 
-- [ ] Updated `docs/PRD.md` / `docs/USE_CASES.md` / `docs/TECH_SPEC.md` (if applicable)
-- [ ] Added or updated ADR in `docs/adr/` (if architectural decision changed)
+- [ ] Updated `docs/requirements/` (`prd.md` / `use_cases.md` / `domain_rules.md` / `decision_log.md`) or added CR in `docs/changes/` (if requirements changed)
+- [ ] Passed requirements audit (`docs/requirements/audit_report.md` if requirements changed)
+- [ ] Updated `docs/architecture/TECH_SPEC.md` or `docs/architecture/adr/` (if architectural decision changed)
 
 ## Safety & Guardrails Checklist
 
