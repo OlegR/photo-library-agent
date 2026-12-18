@@ -1,0 +1,113 @@
+# Verification, Benchmark & Offline Evaluation Plan (`EVALS.md`)
+
+**Status:** `v1.0 Baselined (Phase 2 Architecture — Ready for Milestone 1.1)`  
+**Upstream Contracts:** [prd.md §5 NFR-1..NFR-4](../requirements/prd.md), [use_cases.md](../requirements/use_cases.md), [TECH_SPEC.md](TECH_SPEC.md), [ADR-004](adr/ADR-004-perceptual-hash-and-quality-metrics.md), [ADR-005](adr/ADR-005-local-vlm-provider-8gb-apple-silicon.md), `DEC-028`, `DEC-036`, `DEC-049`
+
+---
+
+## 1. Definition of Done (Code DoD) & Public-Repo CI Gates
+
+Because `photo-library-agent` is a **Public** GitHub repository (`OlegR/photo-library-agent`), every Pull Request MUST pass automated quality, safety, and privacy gates before merge.
+
+### 1.1 Mandatory PR Gate Matrix (`.github/workflows/ci.yml`)
+
+| Gate | Command / Mechanism | Runner(s) | Pass Condition |
+| :--- | :--- | :--- | :--- |
+| **Formatting** | `uv run ruff format --check src tests scripts` | `ubuntu-latest` | 0 formatting diffs |
+| **Linting & Import Rules** | `uv run ruff check src tests scripts` | `ubuntu-latest` | 0 errors/warnings |
+| **Static Type Safety** | `uv run mypy --strict src` | `ubuntu-latest` | 0 type errors |
+| **Unit & Integration Suite** | `uv run pytest -q` (with real `exiftool` installed; `ffmpeg` added in M1.2) | `ubuntu-latest` AND `macos-latest` | 100% pass; zero personal binary media in repo |
+| **Public-Repo Privacy Guard** | `.github/workflows/privacy-guard.yml` (`gitleaks` + `python3 scripts/privacy_check.py`) + local `.githooks/pre-commit` & `.githooks/pre-push` | `ubuntu-latest` | 0 tracked media/sidecar/`.db`/`.db-wal`/`.db-shm`/`.db-journal`/`.sqlite*`/`.agent.lock`/`.tmp_staging`/`.__agent_*.partial`/`.env` files; 0 leaked secrets/PII/paths |
+
+*(Note: `macos-latest` verifies APFS/Unicode NFC-NFD Ukrainian month names `01 Січень`..`12 Грудень`, `fcntl.flock`, `pillow-heif`, and `exiftool` integration natively on macOS.)*
+
+---
+
+## 2. Milestone 1.1 Deterministic Verification Matrix
+
+All automated `pytest` tests generate synthetic images, containers, XMP files, and ExifTool metadata dynamically inside `tmp_path` (`tests/fixtures/` contains pure Python generators only).
+
+### 2.1 Functional Traceability (`UC-01`..`UC-12`)
+
+| Test Suite | Covered Specs | Critical Assertions |
+| :--- | :--- | :--- |
+| `test_architecture_imports.py` | `DEC-002`, `ADR-003` | AST/import inspection verifies `cli/` (and M1.2 `agent/`) never import `sqlite3`, `db/*`, `tools.fs_tx`, `tools.exiftool_adapter`, `tools.media_decoder`, `os.unlink`, or `os.replace`. |
+| `test_magic_bytes_and_xmp.py` | `UC-01`, `UC-03(a)`, `DEC-029`, `DEC-046` | All 18 allowed extensions pass; `.webp`-as-`.jpg` and `.png`-as-`.jpg` route to `_review/unsupported/` without renaming; 0-byte/corrupt & Pillow `MAX_IMAGE_PIXELS` decompression bombs route to `_review/corrupted/`; `<stem>.<ext>.xmp` beats `<stem>.xmp`; `RAW` beats `JPEG`; case-insensitive & NFD/NFC pairing (`DSC_001.JPG + dsc_001.xmp`); ambiguous non-RAW `<stem>.xmp` → `_review/unsupported/`; malformed XML & XXE entity-expansion `.xmp` safely isolated to `_review/corrupted/`. |
+| `test_staging_collisions.py` | `domain_rules §3`, `AUD-008`, `ARCH-007` | Flat `_needs_date/` / `_review/*` collisions append `__<sha256[:6]>` and `_01` (including case-only collisions `Photo.jpg` vs `photo.jpg` via `NFC().casefold()` for APFS parity); bound `.xmp` inherits `<parent_staging_stem>.<parent_ext>.xmp` (`DSC_001.nef.xmp` vs `DSC_001.jpg.xmp`) with full `__<sha6>`/`_01` on `.xmp` collision; discarded `.xmp` preserves original filename in `_review/unsupported/`. |
+| `test_dedup_exact_pixel.py` | `UC-02`, `DEC-004`, `DEC-034`, `ADR-004` | `byte_exact` & `pixel_hash_v1` (orientation-normalized + RGBA-over-black); `<ARCHIVE_ROOT>` stays read-only (`richer_exif_for_phase2 = True`); Stage 5a resolves `_inbox/` ↔ `_needs_date/` correctly based on clean vs Tier 1/2 timestamp; RAW skips `pixel_hash`. |
+| `test_m11_screenshots_companions.py` | `UC-03`, `UC-06`, `DEC-024`, `DEC-033`, `DEC-045` | `Apple:ImageCaptureType == 1`, `UserComment`, prefixes, mobile+desktop `.png` dims → `_review/screenshots/` (+ cascaded Live `.mov` / `RAW`); untagged messenger `.jpg` preserved; same-folder `RAW+JPEG` (`ProRAW .dng+.heic`) quarantines `RAW`, inherits valid non-Tier-1 `RAW` date onto undated `.jpg` (`inherited_raw`), blocks `1970` Tier 1 inheritance, rejects cross-folder/conflicting `Make`/`Model`/aspect-ratio pairs. |
+| `test_dates_anomalies_tz.py` | `UC-07`, `UC-09`, `DEC-019`, `DEC-021`, `DEC-038`, `DEC-043`, `DEC-047`, `DEC-048` | Strict calendar filename parsing; video UTC conversion (`batch_tz → GPS → host`); naive video `XMP:DateCreated` & naive `.avi`/`.mpg`/`.mpeg` `RIFF:DateTimeOriginal` wall-clock preservation; zeroed `CreateDate`/`TrackCreateDate` & secondary `1904` ignored when primary valid; Tier 1 (`1970`, `1904`, `1980 00:02`, `future`, `pre_1995`); Tier 2 (`tag_discrepancy`, photo+video `web_export_chaos`, `batch_outlier` w/ Tier 1 exclusion, `tz_drift` `<= 48h` + `<= 500 m` Haversine AND-filter + no UTC `MediaCreateDate` false vote + no `"unknown_camera"` outvoting named cameras + `50/50` tie). |
+| `test_needs_date_actions.py` | `UC-07`, `UC-09`, `DEC-039`, `DEC-052`, `DEC-053` | `assign_date`, `assign_approx`, `clock_shift`, `tz_retag` (wall-clock preserved, offset & UTC recomputed), `confirm_existing` full Direct Move vs Staged Write truth table + `--confirm-pre-1995`; Stage 3 & Stage 4 strict `NeedsDateBatch` scope (`DEC-053`); `month_approx`/`year_approx` `folder_cursors` continuity & `23:59:59` overflow (`DEC-027`); `day_approx` `m1_default` slot skipping (`DEC-022`). |
+| `test_archive_indexer.py` | `UC-10`, `domain_rules §4.4`, `ARCH-014` | Canonical path parsing, `legacy_unparsed`, `xmp_sha256` binding (and strictly `archive_items.xmp_sha256 IS NULL` when a self-contained item's `.xmp` routes to `_review/unsupported/`), corrupt archive item logging without abort, monotonic `folder_cursors.max_counter_seq` even on external deletion & `NULL` EXIF `2009-07 (0020).avi`, incremental rescan skipping unchanged `(size, mtime_ns)`. |
+| `test_guardrails_policy.py` | `UC-12`, `DEC-005`, `DEC-037` | Equal/nested `<ARCHIVE_ROOT>` & `<STAGING_ROOT>` rejected; `<DATA_ROOT>` inside `<ARCHIVE_ROOT>` rejected; `PlanToken` 24h TTL, `index_version` drift, `source_scope` `(size, mtime_ns)` drift (ignoring `.DS_Store`), `NeedsDateBatch` unaffected by unrelated `_inbox/` changes. |
+| `test_cli_and_subprocess_safety.py` | `TECH_SPEC §3.3, §5.2`, `DEC-014` | `Typer CliRunner` tests (M1.1 commands): `ingest` & `needs-date resolve` always print `DryRunPlan` before `--yes`/prompt, `photo-agent apply <plan_token>` two-step execution, `--json` schema parity, exact exit codes (`0/2/3/4/5`), `ExifTool` arg-injection safety on filenames starting with `-` / `@` or containing `\n`/`\r`. |
+
+### 2.2 Crash-Recovery & Fault-Injection Suite (`UC-11`)
+
+Dedicated deterministic fault-injection hooks in tests simulate crashes and OS errors at every critical transition:
+1. Crash after `PLANNED` → Step 0 prunes stale rows cleanly.
+2. Crash after `PRE_HASH_SAVED` (`MEDIA` & `STANDALONE_XMP`, `prior_execution_state = NULL` and `NEEDS_DATE`) before move, after media move before `.xmp` move, and after move before DB commit → Step 2 completes or cleanly restores `rollback_snapshot`.
+3. Crash after `STAGED_METADATA_WRITTEN` (self-contained media, `RAW`/`.avi` `.xmp` with both `original_xmp_sha256` & `post_edit_xmp_sha256`, and `DEC-030` `.png`/`.3gp` dynamic fallback preserving existing `XMP:Rating` and cleaning aborted `.tmp_staging` media temp) → Step 1 preserves any valid already-placed `target_path`, completes move of missing destinations (media first if missing, `.xmp` second), handles crash after both moves prior to `unlink`/commit, and commits `ARCHIVED` without re-running `exiftool`.
+4. `DEC-037` unexpected `FileExistsError` on destination: (a) collision directly on `target_path` against an external file having identical SHA-256 resets `media_target_placed = 0` without deleting the pre-existing file; (b) collision on `xmp_target_path` after `target_path` was placed (`media_target_placed = 1`, including `RAW`/`.avi` where `.xmp` was edited) unlinks orphan `target_path` leaving intact sources (`original_sha256` & `original_xmp_sha256`); subsequent `Crash-Reconcile` (`AUD-002`) unlinks `.tmp_staging` artifact and restores `rollback_snapshot` without conflict-alert deadlock or `<ARCHIVE_ROOT>` orphan pollution.
+5. `AUD-003` Stage 8 per-file `FileCorruptedError` (including collision inside `_review/corrupted/` against existing files and active `DryRunPlan` targets) → persists `_review/corrupted/` plan, moves media+`.xmp`, unlinks source **before** committing `QUARANTINED`, continues remaining batch; vs `ENOSPC` / `EIO` / `EROFS` → immediate abort without misrouting healthy files.
+6. Cross-volume `EXDEV` simulation → writes `.__agent_<uuid>.partial`, verifies hash, cleans `.__agent_*.partial` in Step 3 while strictly preserving unrelated user `download.partial` (`DEC-044`), and unlinks `.DS_Store`/AppleDouble `._*`/`Thumbs.db`/empty `_inbox/` dirs strictly after successful batch.
+
+### 2.3 Milestone 1.2 Deterministic Logic & Agent Guardrails Suite
+
+| Test Suite | Covered Specs | Critical Assertions |
+| :--- | :--- | :--- |
+| `test_phash_and_quality_metrics.py` | `ADR-004`, `DEC-049` | Deterministic `phash_dct64_v1` (`bitorder="big"`, invariant to JPEG recompress/resize), bounded chunked Hamming search (`chunk_size <= 32`) against 10k+ vectors, 3×3 Laplacian `blur` (downscaled-only `<= 1024px`) & Rec.601 `exposure`, standalone `RAW` `< 1024px` vs `>= 1024px` vs absent embedded preview (`AUD-009`). |
+| `test_m12_bursts_and_variants.py` | `UC-03(d)(e)`, `UC-04`, `DEC-035`, `DEC-041`, `DEC-051` | `Step 6a` intra-batch bursts (`<= 5s`, midnight boundary, `SubSecTimeOriginal` tie-sort, excl. Tier 1/2 & `approx`), `Step 6b` symmetric global variants (`(HEIC==PNG==TIFF) > JPEG > RAW`, `0.90` never swallowing `0.92` burst, partial burst archive match, `DEC-051` archived-`RAW` exemption), `Step 6c` deterministic fallback tie-breaker. |
+| `test_m12_vlm_agent_lifecycle.py` | `UC-05`, `UC-06`, `UC-07`, `UC-12`, `UC-13`, `ADR-005`, `DEC-042`, `DEC-050` | M1.2 Preference Memory & Agent tests: `PolicyError` on out-of-bounds prefs + defensive read clamp, `prefs show/set/reset` CLI, unconditional `PolicyError` on non-loopback `VLM_BASE_URL` (incl. DNS non-loopback & redirects), `FFmpeg` `--` path safety, mocked `LocalModelProvider` timeout & malformed JSON graceful fallback (`Step 6c` deterministic tie-breaker, `Stage 7b` `midday` fallback, `Stage 3/7` safe non-quarantine warning), single shared Ollama model / `keep_alive="0"` unload between chat and VLM stages, `AgentExecutor` confirmation pause before `commit_preference_change`. |
+
+---
+
+## 3. NFR-1 Scale & Memory Benchmark (Synthetic 100k Harness)
+
+Per stakeholder decision, `NFR-1` verification uses a standalone **synthetic generator** (`scripts/gen_synthetic_archive.py`) rather than duplicating real personal family photos:
+
+- **Synthetic Tree Profile (`100,000` files):**
+  - 75% canonical date photos (`.jpg`, `.heic` / valid minimal JPEG bytes with synthetic EXIF tags across `2008`–`2026` folders)
+  - 10% synthetic `.mov`/`.mp4` stubs (valid ISO BMFF `ftyp`/`moov` metadata headers)
+  - 5% `RAW` stubs + paired `<canonical_stem>.<ext>.xmp` sidecars
+  - 5% canonical `month_approx` / `year_approx` counter files (`YYYY-MM (NNNN)`)
+  - 5% `legacy_unparsed` paths + 10 intentionally corrupted/unreadable files
+- **Measured Metrics & Pass Thresholds (`DEC-028`):**
+  1. **Initial Read-Only Index (`M1.1`):** wall time `<= 900s` (`15 min`) and peak RSS `<= 1.5 GB` (measured via `/usr/bin/time -l` / `ru_maxrss`).
+  2. **Incremental Rescan (unchanged 100k + 50 new/deleted files):** wall time `<= 30s` and peak RSS `<= 1.5 GB`.
+  3. **M1.2 Incremental `phash_dct64_v1` Backfill:** peak RSS `<= 1.5 GB`, zero re-computation of `original_sha256` / `pixel_hash`.
+- *(In CI, a scaled 2,000-file sanity benchmark runs in `< 10s` to catch algorithmic `O(N^2)` regressions early; the full 100,000-file benchmark runs locally on Apple M1 SSD before M1.1 & M1.2 sign-off.)*
+
+---
+
+## 4. Milestone 1.2 Offline AI Evaluation & Threshold Calibration
+
+### 4.1 Evaluation Dataset (`sandbox/eval_dataset/`)
+Stored strictly outside Git (`sandbox/eval_dataset/labels.json` + local test media), structured into 5 labeled tracks (`~200–400` representative items total + a pure-synthetic mini sanity fixture in `tests/`):
+
+| Track | Required Labels / Ground Truth | Minimum Sample Guidance |
+| :--- | :--- | :--- |
+| **A. Clutter (`Stage 3`)** | `is_clutter` (`screenshot` \| `receipt` \| `document` \| `meme` \| `clean_photo`), incl. messenger `.jpg` family photos (hard negatives) | `>= 80` items (`~40%` clutter, `~60%` hard-negative family photos) |
+| **B. Low Quality (`Stage 7`)** | `is_low_quality` + sub-reasons (`blur`, `exposure`, `bad_framing`), incl. night scenes (hard negatives), `RAW` `< 1024px` underexposed preview, `RAW` `>= 1024px` blurry preview (`DEC-049`) | `>= 80` items |
+| **C. Global Variants (`Step 6b`)** | `variant_group_id` linking originals + resized/cropped/WhatsApp/Telegram re-encodes, plus same-event distinct-angle negative pairs | `>= 40` positive variant pairs + `>= 40` hard-negative event pairs |
+| **D. Burst Series (`Step 6a/6c`)** | `burst_group_id` + human-annotated acceptable keeper set (`acceptable_keepers[]`) + partial archive-match subsets | `>= 15` burst groups (`3–8` frames each) |
+| **E. `approx` Ordering (`Stage 7b`)** | `expected_bucket` (`morning`, `midday`, `sunset`, `evening`, `night`) for photos & `approx` videos | `>= 50` items across all 5 buckets |
+
+### 4.2 Target Metrics & Calibration Protocol (`DEC-036`)
+
+`scripts/run_evals.py` evaluates tracks A–E reproducibly and emits a JSON + Markdown report:
+
+| Task | Mandatory Pass Target (`NFR-3` / `DEC-036`) | Diagnostic Metrics |
+| :--- | :--- | :--- |
+| **Clutter / Screenshots** | **`Precision >= 95.0%`**, **`Recall >= 85.0%`** | `F1`, False Positive Rate on messenger `.jpg` family photos |
+| **Low-Quality (`blur`/`exposure`/`bad_framing`)** | **`Precision >= 90.0%`**, **`Recall >= 80.0%`** | Per-reason (`blur`, `exposure`, `bad_framing`) P/R; night-scene FP rate |
+| **Global Variants** | **`Precision >= 95.0%`**, **`Recall >= 85.0%`** | `F1`, False Positive Rate on burst/multi-angle pairs (`< 0.90`) |
+| **Burst Selection (`Step 6c`)** | Tracking benchmark (`>= 85%` `recommended_keeper ∈ acceptable_keepers[]`) | Fallback agreement rate vs VLM selection |
+| **`day_approx` Buckets (`Stage 7b`)** | Tracking benchmark (`>= 80%` exact/adjacent chronological bucket accuracy) | Video keyframe extraction success rate |
+| **8 GB M1 Hardware Budget (`ADR-005`)** | Peak combined `(Python + Ollama)` RSS fits inside 8 GB without OOM / swap freeze | Median latency per image (`ms/img`), VLM JSON parse failure rate (`< 1%`) |
+
+### 4.3 Preliminary Clamp Calibration Procedure (`DEC-036`)
+Before locking M1.2 defaults:
+1. Run parameter sweep on Track B (`blur_laplacian_threshold` across `[30..250]`, `exposure_clip_ratio` across `[0.70..0.95]`) and Track C/D (`variant_similarity_threshold` across `[0.80..0.96]`, `burst_similarity_threshold` across `[0.82..0.97]`).
+2. Select default operating points maximizing Recall while strictly clearing mandatory Precision floors (`>= 90%` / `>= 95%`), and confirm `[min, max]` clamp bounds in `Guardrails` (`TECH_SPEC.md §8.1`) still protect against false positives at both extremes (`PolicyError` boundaries).
+3. Benchmark 2B–4B quantized Ollama VLM candidates (e.g., `qwen2.5vl:3b` / `qwen3-vl:2b` / `gemma3:4b`) on Tracks A, B, D, E using `max_edge = 768px` resize (`ADR-005`) and record winning model ID in `TECH_SPEC.md` before M1.2 release.

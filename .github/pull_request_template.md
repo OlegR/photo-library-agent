@@ -6,7 +6,7 @@
 
 - [ ] Updated `docs/requirements/` (`prd.md` / `use_cases.md` / `domain_rules.md` / `decision_log.md`) or added CR in `docs/changes/` (if requirements changed)
 - [ ] Passed requirements audit (`docs/requirements/audit_report.md` if requirements changed)
-- [ ] Updated `docs/architecture/TECH_SPEC.md` or `docs/architecture/adr/` (if architectural decision changed)
+- [ ] Updated `docs/architecture/TECH_SPEC.md`, `docs/architecture/adr/`, `docs/architecture/EVALS.md`, and kept `docs/architecture/DIAGRAMS.md` in sync (if architectural decision or module/integration boundary changed)
 
 ## Safety & Guardrails Checklist
 

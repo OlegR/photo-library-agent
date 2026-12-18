@@ -39,26 +39,72 @@ env/
 
 # Local databases, caches & logs
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 *.log
 .cache/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
 
+# Agent runtime / temp artifacts (public-repo hygiene)
+.agent.lock
+.tmp_staging/
+.__agent_*.partial
+
 # Test media sandbox (never commit personal photos/videos)
 sandbox/
 photo_sandbox/
+
+# Photos (Phase 1 allowlist)
 *.heic
 *.HEIC
+*.heif
+*.HEIF
 *.jpg
 *.JPG
 *.jpeg
 *.JPEG
 *.png
 *.PNG
+*.tiff
+*.TIFF
+*.tif
+*.TIF
+*.cr2
+*.CR2
+*.nef
+*.NEF
+*.arw
+*.ARW
+*.dng
+*.DNG
+
+# Videos (Phase 1 allowlist)
 *.mov
 *.MOV
 *.mp4
 *.MP4
+*.avi
+*.AVI
+*.m4v
+*.M4V
+*.3gp
+*.3GP
+*.mpg
+*.MPG
+*.mpeg
+*.MPEG
+
+# Sidecars
+*.xmp
+*.XMP
+*.aae
+*.AAE

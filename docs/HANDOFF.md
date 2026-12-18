@@ -10,6 +10,7 @@ Living handoff entrypoint for transitioning between project phases without carry
 | :--- | :--- | :--- | :--- | :--- |
 | `D01` | Building First Photo Agent | [Building First Photo Agent](conversation://d3e7af46-2774-448f-8601-ad7d93b37de3) | Первинне обговорення ідеї, цілей та проєктування фото-агента. | `(pre-tracking)` |
 | `D02` | Phase 1: Git Workflow & Business Requirements | [Phase 1: Business Requirements](conversation://337c54d5-a5e1-4758-a28a-fd29ef01f517) | Налаштовано GitHub Flow + `gh` CLI, Living Specs, аудит/стоп-правила, `Session Metrics` та завершено базлайнінг бізнес-вимог Phase 1 (`DEC-001`..`DEC-053`). | `D02_Business_Requirements` |
+| `D03` | Phase 2: Architecture & Technical Design | [Phase 2: Architecture & Technical Design](conversation://8f9376e2-1a00-48a9-a4f3-9d29cb5fe7a1) | Спроєктовано архітектуру Phase 2 (`TECH_SPEC`, `ADR-001..005`, `DIAGRAMS`, `EVALS`), пройдено 2-етапний аудит і `Simplicity/YAGNI` та налаштовано `Privacy/Secret Guard`. | `D03_Architecture_TechSpec` |
 
 *Повна статистика часу та токенів по діалогах зберігається поза Git у Google-таблиці `Photo Library Agent - Session Metrics` (`1bo_8JGebNFm5vpbEcFY7cPXtqnC9oi61sEODIzp8SUA`).*
 
@@ -17,21 +18,21 @@ Living handoff entrypoint for transitioning between project phases without carry
 
 ## 2. Current Handoff Snapshot
 
-- **Status:** `Phase 1 Business Requirements BASELINED & MERGED to main (Ready for Phase 2: Architecture)`
-- **Git State:** Вся специфікація Phase 1 (`DEC-001`..`DEC-053`), правила аудиту/стоп-правил та `handoff-session` інтегровані у `main` через Squash PR з гілки `docs/business-requirements`.
+- **Status:** `Phase 2 Architecture BASELINED & MERGED to main (Ready for Milestone 1.1: Deterministic Core)`
+- **Git State:** Уся архітектурна специфікація Phase 2, діаграми з правилами двостороннього синку, 2-етапний гейт `audit-architecture` + `simplicity-reviewer`, `.gitignore` та автоматичний `Privacy & Secret Guard` інтегровані у `main` через Squash PR з гілки `docs/architecture`.
 - **Completed Deliverables:**
-  - Авторизовані бізнес-правила та специфікації (`intent_baseline.md v1.10`, `prd.md v1.0`, `domain_rules.md`, `use_cases.md`, `decision_log.md DEC-001..DEC-053`).
-  - Правила аудиту, стоп-правила (`max 2–3 / 1–2` ітерації, L1 vs L2) та протокол HITL-таблиці (`GEMINI.md §3–4`, `.agents/skills/audit-requirements/`).
-  - Налаштовано `gh` CLI PR-цикл (`GIT_WORKFLOW.md`), Google-таблиці `HITL_Queue` та `Session Metrics`, а також механізм `handoff-session` (`GEMINI.md §5`, `.agents/skills/handoff-session/`).
+  - Технічна архітектура Phase 2: [TECH_SPEC.md](architecture/TECH_SPEC.md), [DIAGRAMS.md](architecture/DIAGRAMS.md) (8 діаграм із контурами й стейт-машиною), `ADR-001..005`, [EVALS.md](architecture/EVALS.md) та [audit_report.md](architecture/audit_report.md) (`BASELINED / READY FOR MILESTONE 1.1` після 2 раундів `architecture-auditor` + 1 проходу `simplicity-reviewer`).
+  - Двосторонній синк діаграм і двоступеневий аудит (`Audit <= 2 → 1× Simplicity → Unified Report`, без крос-модельного рев’ю) закріплено в [GEMINI.md](../GEMINI.md), `.agents/skills/audit-architecture/` та `.github/pull_request_template.md`.
+  - Безпека публічного репозиторію: розширено `.gitignore`, створено [privacy_check.py](../scripts/privacy_check.py), локальні `.githooks/pre-commit` + `.githooks/pre-push` (`core.hooksPath=.githooks`), CI-воркфлоу [privacy-guard.yml](../.github/workflows/privacy-guard.yml), налаштовано `noreply` Git email і GitHub Code Security / Push Protection.
+  - Зафіксовано апаратні параметри локального середовища (`Apple M1`, `8 GB RAM`, `macOS 27.0.1`, `exiftool 13.59`, `python@3.12` + `3.14.4`; `uv` і `ffmpeg` встановлюються у M1.1 / M1.2 відповідно) та погоджено ізольований `sandbox/` + синтетичний 100k `NFR-1` бенчмарк.
 - **Mandatory Read Set (прочитати першими в новому діалозі):**
   1. [GEMINI.md](../GEMINI.md)
-  2. [intent_baseline.md](requirements/intent_baseline.md)
-  3. [decision_log.md](requirements/decision_log.md)
-  4. [domain_rules.md](requirements/domain_rules.md)
-  5. [prd.md](requirements/prd.md)
-  6. [use_cases.md](requirements/use_cases.md)
-- **Next Objective (`Phase 2 — Архітектура та технічне проєктування`):**
-  1. Створити гілку `docs/architecture` від актуального `main`.
-  2. Перевірити локальне середовище macOS (чип Apple Silicon, RAM, `uv`, `python`, `exiftool`, `ffmpeg`), доповнити `.gitignore` рештою дозволених медіа-розширень (`.cr2`, `.nef`, `.arw`, `.dng`, `.tiff`, `.tif`, `.avi`, `.m4v`, `.3gp`, `.mpg`, `.mpeg`, `.xmp`, `.aae`) та визначити ізольований локальний тестовий стенд.
-  3. Спроєктувати та зафіксувати `docs/architecture/TECH_SPEC.md`, архітектурні рішення `docs/architecture/adr/` (SQLite/Library Index + `staging_journal` DDL, шари `UI → Agent/Executor → Guardrails → Tools → Local LLM/VLM`, закриття `DEFERRED_TO_TECH_SPEC` пунктів) і `docs/architecture/EVALS.md` + CI/Code DoD.
-  4. Затвердити архітектуру (із дотриманням `GEMINI.md §4` Stop Rules та HITL-таблиці) перед стартом реалізації **Milestone 1.1**.
+  2. [TECH_SPEC.md](architecture/TECH_SPEC.md)
+  3. [DIAGRAMS.md](architecture/DIAGRAMS.md)
+  4. [EVALS.md](architecture/EVALS.md)
+  5. `docs/architecture/adr/` (`ADR-001`..`ADR-005`)
+  6. `docs/requirements/` (`intent_baseline.md`, `decision_log.md`, `domain_rules.md`, `prd.md`, `use_cases.md` — як авторитетний L1-бейзлайн)
+- **Next Objective (`Milestone 1.1 — Deterministic Ingestion Core`):**
+  1. Ініціалізувати Python-середовище (`brew install uv`, перевірити сумісність `arm64` wheels під Python `3.14` із fallback на `3.12` через `uv python pin 3.12`, `uv sync`), налаштувати `pyproject.toml` (`ruff`, `mypy --strict`, `pytest`) та `.github/workflows/ci.yml` (`ubuntu-latest` + `macos-latest`, без `ffmpeg` на етапі M1.1).
+  2. Побудувати **Walking Skeleton** + **Architecture Fitness Functions** (`test_architecture_imports.py`, `LibraryDB` `schema_version = 1`, `GuardrailsPolicy`, `ExifToolBatchAdapter` 1 `-stay_open` процес, `MagicBytes` 4 KB префільтр, `AtomicFS` + `Crash-Reconcile`) на новій гілці `feat/m11-core` від чистого `main`.
+  3. Реалізувати та протестувати повний детермінований M1.1 пайплайн (`index_archive`, `plan_inbox_ingest`, `needs-date list/resolve`, `apply`/`execute_plan`, `Stage 8` + `Crash-Reconcile` fault-injection тести, і синтетичний 100k `NFR-1` бенчмарк) строго без заглушок M1.2 згідно з `SIMP-001`.
