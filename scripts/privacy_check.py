@@ -114,7 +114,9 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "email_address",
-        re.compile(r"\b[A-Za-z0-9._%+-]+@(?!example\.com\b|example\.org\b|users\.noreply\.github\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+        re.compile(
+            r"\b[A-Za-z0-9._%+-]+@(?!example\.com\b|example\.org\b|users\.noreply\.github\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+        ),
     ),
     (
         "phone_number",
@@ -167,7 +169,9 @@ def check_path(rel_path: str) -> str | None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Check repo files for secrets, PII, media, or DB leaks.")
+    parser = argparse.ArgumentParser(
+        description="Check repo files for secrets, PII, media, or DB leaks."
+    )
     parser.add_argument("--staged", action="store_true", help="Inspect only staged Git files.")
     args = parser.parse_args()
 

@@ -1,0 +1,223 @@
+"""ReadOnlyArchiveFS proxy and non-overwriting AtomicFS primitives (DEC-037, DEC-044)."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import os
+import unicodedata
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+from typing import BinaryIO
+
+from photo_library_agent.contracts import is_os_junk, normalize_nfc
+from photo_library_agent.errors import PolicyError, VolumeIOError
+
+_HASH_CHUNK_BYTES = 65536
+_VOLUME_IO_ERRNOS = frozenset(
+    {
+        errno.ENOSPC,
+        errno.EIO,
+        errno.EROFS,
+        errno.EACCES,
+        errno.EPERM,
+        errno.EDQUOT,
+        errno.ENXIO,
+    }
+)
+
+
+def _translate_os_error(exc: OSError, context: str) -> OSError:
+    if exc.errno in _VOLUME_IO_ERRNOS:
+        raise VolumeIOError(f"{context}: {exc}") from exc
+    return exc
+
+
+class ReadOnlyArchiveFS:
+    """Capability proxy exposing strictly read-only operations on <ARCHIVE_ROOT>."""
+
+    def __init__(self, archive_root: Path) -> None:
+        self._root = archive_root.resolve(strict=False)
+
+    @property
+    def root(self) -> Path:
+        return self._root
+
+    def _resolve_inside(self, rel_path: str) -> Path:
+        norm = normalize_nfc(rel_path)
+        candidate = (self._root / norm).resolve(strict=False)
+        if not candidate.is_relative_to(self._root):
+            raise PolicyError(f"Archive path {rel_path!r} escapes archive_root.")
+        return candidate
+
+    def walk_archive(self) -> Iterator[tuple[str, Path, os.stat_result]]:
+        """Yield (NFC relative POSIX path, absolute Path, stat_result) read-only."""
+        if not self._root.exists():
+            return
+        for dirpath, dirnames, filenames in os.walk(self._root):
+            dirnames.sort()
+            filenames.sort()
+            dir_p = Path(dirpath)
+            for name in filenames:
+                if is_os_junk(name):
+                    continue
+                abs_p = dir_p / name
+                resolved = abs_p.resolve(strict=False)
+                if not resolved.is_relative_to(self._root):
+                    continue
+                rel_posix = unicodedata.normalize("NFC", abs_p.relative_to(self._root).as_posix())
+                yield rel_posix, abs_p, abs_p.stat()
+
+    def exists(self, rel_path: str) -> bool:
+        return self._resolve_inside(rel_path).exists()
+
+    def stat(self, rel_path: str) -> os.stat_result:
+        return self._resolve_inside(rel_path).stat()
+
+    def open_rb(self, rel_path: str) -> BinaryIO:
+        return self._resolve_inside(rel_path).open("rb")
+
+    def sha256_file(self, rel_path: str) -> str:
+        target = self._resolve_inside(rel_path)
+        return AtomicFS.sha256_file(target)
+
+
+class AtomicFS:
+    """Non-overwriting atomic link/copy primitives for Stage 8 and Crash-Reconcile."""
+
+    @staticmethod
+    def sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        try:
+            with path.open("rb") as fh:
+                while chunk := fh.read(_HASH_CHUNK_BYTES):
+                    digest.update(chunk)
+        except OSError as exc:
+            raise _translate_os_error(exc, f"Hashing failed for {path}") from exc
+        return digest.hexdigest()
+
+    @staticmethod
+    def same_inode(path_a: Path, path_b: Path) -> bool:
+        try:
+            st_a = path_a.stat()
+            st_b = path_b.stat()
+        except OSError:
+            return False
+        return st_a.st_dev == st_b.st_dev and st_a.st_ino == st_b.st_ino
+
+    @staticmethod
+    def ensure_parent_dir(dst: Path) -> None:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise _translate_os_error(exc, f"Failed creating directory {dst.parent}") from exc
+
+    @classmethod
+    def _stream_copy_partial(cls, src: Path, dst_dir: Path) -> tuple[Path, str]:
+        partial = dst_dir / f".__agent_{uuid.uuid4().hex}.partial"
+        digest = hashlib.sha256()
+        try:
+            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except OSError as exc:
+            raise _translate_os_error(exc, f"Failed opening partial file {partial}") from exc
+
+        try:
+            with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+                while chunk := in_fh.read(_HASH_CHUNK_BYTES):
+                    out_fh.write(chunk)
+                    digest.update(chunk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+            expected_sha = digest.hexdigest()
+            actual_sha = cls.sha256_file(partial)
+            if actual_sha != expected_sha:
+                raise VolumeIOError(f"Checksum mismatch copying {src} -> {partial}")
+            return partial, expected_sha
+        except Exception as exc:
+            cls.unlink_if_exists(partial)
+            if isinstance(exc, OSError) and not isinstance(exc, VolumeIOError):
+                raise _translate_os_error(exc, f"Stream copy failed {src} -> {partial}") from exc
+            raise
+
+    @classmethod
+    def copy_to_staged(cls, src: Path, staged_dst: Path) -> str:
+        """Atomically copy src into staged_dst via .__agent_<uuid>.partial + os.link."""
+        cls.ensure_parent_dir(staged_dst)
+        partial, digest_hex = cls._stream_copy_partial(src, staged_dst.parent)
+        try:
+            os.link(partial, staged_dst)
+        except FileExistsError:
+            cls.unlink_if_exists(partial)
+            raise
+        except OSError as exc:
+            cls.unlink_if_exists(partial)
+            raise _translate_os_error(exc, f"Failed linking staged copy {staged_dst}") from exc
+        cls.unlink_if_exists(partial)
+        return digest_hex
+
+    @classmethod
+    def link_no_overwrite(cls, src: Path, dst: Path) -> None:
+        """Non-overwriting link/copy from src to dst WITHOUT unlinking src (DEC-037)."""
+        cls.ensure_parent_dir(dst)
+        if dst.exists() or dst.is_symlink():
+            raise FileExistsError(f"Destination already exists: {dst}")
+
+        try:
+            os.link(src, dst)
+            return
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise _translate_os_error(exc, f"Atomic link failed {src} -> {dst}") from exc
+
+        partial, _sha = cls._stream_copy_partial(src, dst.parent)
+        try:
+            os.link(partial, dst)
+        except FileExistsError:
+            cls.unlink_if_exists(partial)
+            raise
+        except OSError as exc:
+            cls.unlink_if_exists(partial)
+            raise _translate_os_error(exc, f"Cross-volume link failed {partial} -> {dst}") from exc
+        cls.unlink_if_exists(partial)
+
+    @classmethod
+    def move_no_overwrite(cls, src: Path, dst: Path) -> str:
+        """Non-overwriting move: link_no_overwrite + hash verification + unlink(src)."""
+        src_sha = cls.sha256_file(src)
+        cls.link_no_overwrite(src, dst)
+        dst_sha = cls.sha256_file(dst)
+        if dst_sha != src_sha:
+            raise VolumeIOError(f"Destination hash verification failed for {dst}")
+        cls.unlink_if_exists(src)
+        return dst_sha
+
+    @staticmethod
+    def unlink_if_exists(path: Path) -> bool:
+        try:
+            path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise _translate_os_error(exc, f"Failed unlinking {path}") from exc
+
+    @staticmethod
+    def cleanup_empty_dirs(root: Path) -> int:
+        """Remove empty subdirectories inside root (never root itself or non-empty dirs)."""
+        if not root.exists():
+            return 0
+        removed = 0
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+            current = Path(dirpath)
+            if current.resolve(strict=False) == root.resolve(strict=False):
+                continue
+            try:
+                if not any(current.iterdir()):
+                    current.rmdir()
+                    removed += 1
+            except OSError:
+                pass
+        return removed
