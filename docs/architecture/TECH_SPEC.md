@@ -87,11 +87,12 @@ photo-library-agent/
 │   └── architecture/                  # TECH_SPEC.md, DIAGRAMS.md, adr/ADR-001..005.md, EVALS.md, audit_report.md
 ├── src/photo_library_agent/
 │   ├── __init__.py
-│   ├── config.py                      # RuntimeConfig (archive_root, staging_root, data_dir, tz; [M1.2: model])
+│   ├── config.py                      # RuntimeConfig (archive_root, staging_root, data_dir, batch_tz; [M1.2: model])
 │   ├── contracts.py                   # Pydantic v2 DTOs (IndexStats, DryRunPlan, NeedsDateBatch, ExecutionResult...)
 │   ├── core.py                        # PhotoLibraryCore facade + ProgressEvent emitter (calls planner directly)
+│   ├── errors.py                      # Shared exception hierarchy (PolicyError, LockBusyError, PlanStaleError, ConflictAbortError, ExternalToolError, VolumeIOError)
 │   ├── guardrails/
-│   │   └── policy.py                  # Unified GuardrailsPolicy (PathSandbox, flock, StalenessGuard, PolicyError)
+│   │   └── policy.py                  # Unified GuardrailsPolicy (PathSandbox, flock, StalenessGuard)
 │   ├── db/
 │   │   ├── schema.py                  # Forward-only SQL migrations (v1 M1.1 5 tables; [M1.2 v2 preference_memory])
 │   │   └── store.py                   # Unified LibraryDB store + transaction() (BEGIN IMMEDIATE)
@@ -108,14 +109,15 @@ photo-library-agent/
 │   │   ├── stage8_execute.py          # StagingTxManager: DryRunPlan execute, DEC-030 fallback, error isolation
 │   │   └── crash_reconcile.py         # Crash-Reconcile First Steps 0–3
 │   ├── tools/
-│   │   ├── magic_bytes.py             # Compact ~60-line pure-Python 4 KB header prefilter + defusedxml
+│   │   ├── magic_bytes.py             # Pure-Python 4 KB header prefilter + defusedxml (10 MB XMP cap + deep TIFF/MOV check)
 │   │   ├── exiftool_adapter.py        # Single persistent -stay_open True process + error classifier
 │   │   ├── media_decoder.py           # Pillow + pillow-heif + RAW preview + [M1.2] phash_dct64_v1 & Laplacian
 │   │   ├── fs_tx.py                   # ReadOnlyArchiveFS, AtomicFS (flock, os.link/unlink, __agent_uuid.partial)
 │   │   ├── video_adapter.py           # [M1.2 only] ffprobe/ffmpeg keyframe extraction
 │   │   └── vlm_provider.py            # [M1.2 only] LocalModelProvider protocol + loopback Ollama adapter
 │   ├── agent/                         # [M1.2 only] ReAct AgentExecutor + confirmation-gated preference tools
-│   └── cli/                           # Typer CLI commands & Rich formatters
+│   └── cli/
+│       └── app.py                     # Typer CLI commands & Rich formatters (imports core/contracts/config/errors only)
 ├── scripts/
 │   ├── privacy_check.py               # Public-repo guard (media/DB/env/.DS_Store/secrets/PII check)
 │   ├── gen_synthetic_archive.py       # NFR-1 synthetic 100k tree generator (for EVALS.md benchmark)
@@ -131,12 +133,12 @@ photo-library-agent/
 
 ## 3. Core API Contracts & CLI Specification
 
-### 3.1 `PhotoLibraryCore` Typed Interface (`src/photo_library_agent/core/`)
+### 3.1 `PhotoLibraryCore` Typed Interface (`src/photo_library_agent/core.py`)
 
-All methods accept an optional `on_progress: Callable[[ProgressEvent], None] | None = None` callback and enforce `Crash-Reconcile First` before scanning/planning/indexing.
+All methods accept an optional `on_progress: Callable[[ProgressEvent], None] | None = None` callback and enforce `Crash-Reconcile First` before scanning/planning/indexing. Unless noted as `[M1.2]`, signatures below represent the exact M1.1 contract (`SIMP-001` — zero M1.2 stubs in M1.1). `execute_plan()` returns `ExecutionResult` on `COMPLETED` or `PARTIAL_ERROR_ISOLATED`, and raises `PlanStaleError` / `ConflictAbortError` / `VolumeIOError` on aborts.
 
-- `reconcile() -> ReconcileReport` — Acquires `.agent.lock`, runs `Crash-Reconcile` Steps 0–3, releases lock.
-- `index_archive(backfill_phash: bool = False) -> IndexStats` — Runs `Crash-Reconcile First` (and unloads any active Ollama model via `keep_alive: "0"` in M1.2), acquires `.agent.lock`, executes incremental read-only `<ARCHIVE_ROOT>` scan (`UC-10`), updates `folder_cursors` & `index_version`, and when `backfill_phash=True` (M1.2) populates `phash_dct64_v1` on both `archive_items` and any existing M1.1 `NEEDS_DATE` rows in `staging_journal` where `perceptual_hash IS NULL` (excluding valid `RAW` without embedded preview).
+- `reconcile(on_progress=None) -> ReconcileReport` — Acquires `.agent.lock`, runs `Crash-Reconcile` Steps 0–3, releases lock.
+- `index_archive(on_progress=None) -> IndexStats` (M1.1; `[M1.2]` adds `backfill_phash: bool = False`) — Runs `Crash-Reconcile First` (and `[M1.2]` unloads any active Ollama model via `keep_alive: "0"`), acquires `.agent.lock`, executes incremental read-only `<ARCHIVE_ROOT>` scan (`UC-10`), updates `folder_cursors` & `index_version`, and when `[M1.2] backfill_phash=True` populates `phash_dct64_v1` on both `archive_items` and any existing M1.1 `NEEDS_DATE` rows in `staging_journal` where `perceptual_hash IS NULL` (excluding valid `RAW` without embedded preview).
 - `plan_inbox_ingest(batch_tz: str | None = None) -> DryRunPlan` — Runs `Crash-Reconcile First`, acquires `.agent.lock`, runs read-only Stages `1..7b` on `<STAGING_ROOT>/_inbox/`, persists immutable `DryRunPlan` (`TTL = 24h`, `source_scope` + `index_version`), releases `.agent.lock` before returning.
 - `list_needs_date(filter_criteria: NeedsDateFilter | None = None) -> NeedsDateBatch` — Queries active `NEEDS_DATE` items from `staging_journal`, enriches `candidate_hints` (parent folder name, `mtime`, neighboring cluster timestamps, optional M1.2 VLM caption/date hint).
 - `plan_needs_date_resolution(selection: NeedsDateFilter, resolution: NeedsDateResolution, batch_tz: str | None = None) -> DryRunPlan` — Validates user resolution (`§4.2.1` rules), enforces `DEC-053` isolation (`Stage 2 → 3 → 4 → 5a → 6 [6a → 6b → 6c] → 7 → 7b`), persists `DryRunPlan` with `mode = "NEEDS_DATE_REENTRY"`.
@@ -158,7 +160,9 @@ All methods accept an optional `on_progress: Callable[[ProgressEvent], None] | N
 ### 3.3 CLI Command Surface (`photo-agent`)
 
 ```text
-photo-agent index [--backfill-phash] [--json]
+photo-agent [--archive-root PATH] [--staging-root PATH] [--data-dir PATH] COMMAND ...
+  # Root options also read PLA_ARCHIVE_ROOT / PLA_STAGING_ROOT / PLA_DATA_DIR
+photo-agent index [--json]                                  # [M1.2 adds: --backfill-phash]
 photo-agent ingest [--tz +02:00|Europe/Kyiv] [--yes] [--json]
 photo-agent apply <plan_token> [--json]             # Explicit two-step execution of a previously previewed DryRunPlan
 photo-agent needs-date list [--batch-id ID] [--folder NAME] [--camera STR] [--reason CODE] [--ids ID1,ID2] [--json]
@@ -174,7 +178,7 @@ photo-agent chat                                   # [M1.2 only] interactive Age
 
 **Note on `--yes` vs Safety (`DEC-014`):** `ingest` and `needs-date resolve` **always** generate and print the full `DryRunPlan` summary first (`plan_token`, counts, destinations, `.png`/`.3gp` fallback warnings) before prompting `[y/N]`; `--yes` only skips the interactive stdin prompt in scripted runs after printing `DryRunPlan`, while `photo-agent apply <plan_token>` executes a previously inspected `DryRunPlan` in strict two-step CLI/agent workflows.
 
-**Exit Codes:** `0` Success / Clean abort on user decline; `2` Validation / `PolicyError` / invalid user input; `3` `.agent.lock` busy; `4` Plan stale / expired / `DEC-037` `FileExistsError` abort / Crash-Reconcile source-compromised conflict; `5` Volume I/O abort (`ENOSPC`/`EIO`/`EROFS`/`EACCES`).
+**Exit Codes:** `0` Success / Clean abort on user decline; `2` Validation / `PolicyError` / invalid user input; `3` `.agent.lock` busy; `4` Plan stale / expired / `DEC-037` `FileExistsError` abort / Crash-Reconcile source-compromised conflict / `ExternalToolError`; `5` Volume I/O abort (`ENOSPC`/`EIO`/`EROFS`/`EACCES`).
 
 ---
 
@@ -567,5 +571,5 @@ Because `photo-library-agent` is a **Public** GitHub repository:
 1. **Zero Personal Artifacts Rule:** `.gitignore` ignores `sandbox/`, `photo_sandbox/`, `*.db`/`*.db-wal`/`*.db-shm`/`*.db-journal`/`*.sqlite*`, `.agent.lock`, `.tmp_staging/`, `.__agent_*.partial`, `.env*`, and all 18 media extensions + `.xmp`/`.aae` (lowercase & uppercase). Automated `tests/` generate all test images/metadata/sidecars programmatically in `tmp_path` (`tests/fixtures/` holds Python factories only, zero binary photos).
 2. **Code DoD per PR:** `ruff format --check` + `ruff check` + `mypy --strict` + `pytest` + security/hygiene scan (verify no tracked media/db/secret tokens).
 3. **GitHub Actions CI (`.github/workflows/ci.yml`):**
-   - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (adding `ffmpeg` in M1.2); runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
-   - **Job 2 (`macos-ci` on `macos-latest`):** Installs `uv`, `exiftool` (adding `ffmpeg` in M1.2); runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).
+   - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
+   - **Job 2 (`macos-ci` on `macos-latest`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).

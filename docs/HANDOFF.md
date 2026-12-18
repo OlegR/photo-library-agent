@@ -36,3 +36,11 @@ Living handoff entrypoint for transitioning between project phases without carry
   1. Ініціалізувати Python-середовище (`brew install uv`, перевірити сумісність `arm64` wheels під Python `3.14` із fallback на `3.12` через `uv python pin 3.12`, `uv sync`), налаштувати `pyproject.toml` (`ruff`, `mypy --strict`, `pytest`) та `.github/workflows/ci.yml` (`ubuntu-latest` + `macos-latest`, без `ffmpeg` на етапі M1.1).
   2. Побудувати **Walking Skeleton** + **Architecture Fitness Functions** (`test_architecture_imports.py`, `LibraryDB` `schema_version = 1`, `GuardrailsPolicy`, `ExifToolBatchAdapter` 1 `-stay_open` процес, `MagicBytes` 4 KB префільтр, `AtomicFS` + `Crash-Reconcile`) на новій гілці `feat/m11-core` від чистого `main`.
   3. Реалізувати та протестувати повний детермінований M1.1 пайплайн (`index_archive`, `plan_inbox_ingest`, `needs-date list/resolve`, `apply`/`execute_plan`, `Stage 8` + `Crash-Reconcile` fault-injection тести, і синтетичний 100k `NFR-1` бенчмарк) строго без заглушок M1.2 згідно з `SIMP-001`.
+
+---
+
+## 3. Deferred Phase-Closure Reminders
+
+- **[DEFERRED → End of Phase 1.1 (`M1.1` Closure)]: Historical Git Author PII Scrub (`git-filter-repo`):**
+  - Historical `main` commits `3f3b475`, `d9d2403`, and `2290beb` contain personal email / local `.local` hostname metadata in Git author/committer headers (and local git config should use GitHub noreply email before later pushes).
+  - **Action when closing Phase 1.1:** Explicitly confirm with the stakeholder and decide whether to rewrite those historical commits via `git-filter-repo` (`.mailmap`) + `git push --force-with-lease` before final public release, and run the Stage D Supply-Chain / Git-History hygiene check. **Never rewrite `main` history without an explicit command.**
