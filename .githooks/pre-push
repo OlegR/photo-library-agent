@@ -1,0 +1,8 @@
+#!/usr/bin/env sh
+set -eu
+
+python3 scripts/privacy_check.py
+
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks detect --no-banner --redact
+fi
