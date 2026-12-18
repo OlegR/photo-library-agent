@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +26,7 @@ from photo_library_agent.db.store import LibraryDB, utc_now_iso
 from photo_library_agent.errors import ConflictAbortError, VolumeIOError
 from photo_library_agent.pipeline.crash_reconcile import (
     commit_journal_completion,
+    resolved_nfc_path,
     unlink_orphan_target_if_owned,
 )
 from photo_library_agent.pipeline.naming import is_within_dir, resolve_staging_path
@@ -87,10 +89,7 @@ def _build_exiftool_tags(action: PlannedAction) -> dict[str, str]:
     is_non_mutated = ext in RAW_EXTS or ext in VIDEO_LEGACY_EXTS
 
     if is_non_mutated:
-        if is_video:
-            return {"XMP:DateCreated": local_with_offset}
-        tags = {"XMP:DateCreated": local_with_offset}
-        return tags
+        return {"XMP:DateCreated": local_with_offset}
 
     if is_video:
         return {
@@ -133,7 +132,6 @@ class StagingTxManager:
         """Execute Stage 8 Steps 1-6 under .agent.lock."""
         actions = plan.all_actions
         total = len(actions)
-        journal_rows = self._persist_pre_hash_saved(plan, actions)
 
         archived_count = 0
         quarantined_count = 0
@@ -142,6 +140,7 @@ class StagingTxManager:
         errors: list[ExecutionError] = []
 
         try:
+            journal_rows = self._persist_pre_hash_saved(plan, actions)
             for idx, (action, row) in enumerate(zip(actions, journal_rows, strict=True), start=1):
                 if on_progress is not None:
                     on_progress(
@@ -154,15 +153,18 @@ class StagingTxManager:
                         )
                     )
 
+                remaining_actions = actions[idx:]
                 if action.requires_staged_write and action.planned_action == "ARCHIVE":
-                    outcome = self._execute_staged_write(plan, action, row, errors)
+                    outcome = self._execute_staged_write(
+                        plan, action, row, remaining_actions, errors
+                    )
                     if outcome == "ARCHIVED":
                         archived_count += 1
                     elif outcome == "QUARANTINED":
                         quarantined_count += 1
                         error_isolated_count += 1
                 else:
-                    self._execute_direct_move(plan, action, row)
+                    self._execute_direct_move(action, row)
                     if action.planned_action == "ARCHIVE":
                         archived_count += 1
                     elif action.planned_action == "NEEDS_DATE":
@@ -216,11 +218,13 @@ class StagingTxManager:
                 prior_state: Literal["NEEDS_DATE"] | None = None
                 rollback_json = None
                 created_at = now
-                if plan.mode == "NEEDS_DATE_REENTRY":
-                    if existing is None or existing.execution_state != "NEEDS_DATE":
-                        raise ConflictAbortError(
-                            f"Item {action.item_id} is not in NEEDS_DATE state for re-entry."
-                        )
+                if plan.mode == "NEEDS_DATE_REENTRY" and (
+                    existing is None or existing.execution_state != "NEEDS_DATE"
+                ):
+                    raise ConflictAbortError(
+                        f"Item {action.item_id} is not in NEEDS_DATE state for re-entry."
+                    )
+                if existing is not None and existing.execution_state == "NEEDS_DATE":
                     prior_state = "NEEDS_DATE"
                     created_at = existing.created_at
                     snap = RollbackSnapshot(
@@ -285,7 +289,6 @@ class StagingTxManager:
 
     def _execute_direct_move(
         self,
-        plan: DryRunPlan,
         action: PlannedAction,
         row: StagingJournalRecord,
     ) -> None:
@@ -295,7 +298,6 @@ class StagingTxManager:
         xmp_target = Path(action.xmp_target_path) if action.xmp_target_path else None
 
         self._move_and_commit_pair(
-            plan=plan,
             row=row,
             media_src=current_path,
             media_dst=target_path,
@@ -311,6 +313,7 @@ class StagingTxManager:
         plan: DryRunPlan,
         action: PlannedAction,
         row: StagingJournalRecord,
+        remaining_actions: list[PlannedAction],
         errors: list[ExecutionError],
     ) -> str:
         current_path = Path(action.current_path)
@@ -328,11 +331,19 @@ class StagingTxManager:
 
         if is_non_mutated:
             staged_xmp_tmp = self.config.tmp_staging_dir / f"{action.item_id}{ext}.xmp"
-            post_edit_xmp_sha = self._prepare_and_write_xmp(
-                xmp_source=xmp_source,
-                staged_xmp_tmp=staged_xmp_tmp,
-                tags=tags,
-            )
+            try:
+                post_edit_xmp_sha = self._prepare_and_write_xmp(
+                    xmp_source=xmp_source,
+                    staged_xmp_tmp=staged_xmp_tmp,
+                    tags=tags,
+                )
+            except ExifToolSystemIOError:
+                AtomicFS.unlink_if_exists(staged_xmp_tmp)
+                raise
+            except ExifToolCorruptedFileError as exc:
+                AtomicFS.unlink_if_exists(staged_xmp_tmp)
+                self._isolate_corrupted_item(plan, row, remaining_actions, str(exc), errors)
+                return "QUARANTINED"
         else:
             staged_tmp = self.config.tmp_staging_dir / f"{action.item_id}{ext}"
             AtomicFS.copy_to_staged(current_path, staged_tmp)
@@ -340,6 +351,7 @@ class StagingTxManager:
                 self.exiftool.write_tags_staged(staged_tmp, tags, is_xmp=False)
                 post_edit_sha = AtomicFS.sha256_file(staged_tmp)
             except ExifToolSystemIOError:
+                AtomicFS.unlink_if_exists(staged_tmp)
                 raise
             except ExifToolUnsupportedTagError:
                 # DEC-030 fallback: keep media untouched, write/update archived <stem>.<ext>.xmp
@@ -356,14 +368,22 @@ class StagingTxManager:
                 xmp_tags = _build_exiftool_tags(action)
                 if "XMP:DateCreated" in xmp_tags:
                     xmp_tags = {"XMP:DateCreated": xmp_tags["XMP:DateCreated"]}
-                post_edit_xmp_sha = self._prepare_and_write_xmp(
-                    xmp_source=xmp_source,
-                    staged_xmp_tmp=staged_xmp_tmp,
-                    tags=xmp_tags,
-                )
+                try:
+                    post_edit_xmp_sha = self._prepare_and_write_xmp(
+                        xmp_source=xmp_source,
+                        staged_xmp_tmp=staged_xmp_tmp,
+                        tags=xmp_tags,
+                    )
+                except ExifToolSystemIOError:
+                    AtomicFS.unlink_if_exists(staged_xmp_tmp)
+                    raise
+                except ExifToolCorruptedFileError as exc:
+                    AtomicFS.unlink_if_exists(staged_xmp_tmp)
+                    self._isolate_corrupted_item(plan, row, remaining_actions, str(exc), errors)
+                    return "QUARANTINED"
             except ExifToolCorruptedFileError as exc:
                 AtomicFS.unlink_if_exists(staged_tmp)
-                self._isolate_corrupted_item(plan, row, str(exc), errors)
+                self._isolate_corrupted_item(plan, row, remaining_actions, str(exc), errors)
                 return "QUARANTINED"
 
         updated_row = row.model_copy(
@@ -395,7 +415,6 @@ class StagingTxManager:
             unlink_list.append(staged_xmp_tmp)
 
         self._move_and_commit_pair(
-            plan=plan,
             row=updated_row,
             media_src=media_src,
             media_dst=target_path,
@@ -414,18 +433,23 @@ class StagingTxManager:
         staged_xmp_tmp: Path,
         tags: dict[str, str],
     ) -> str:
-        if xmp_source is not None and xmp_source.is_file():
+        if xmp_source is not None:
+            if not xmp_source.is_file() or xmp_source.is_symlink():
+                raise ConflictAbortError(
+                    f"Planned XMP source missing prior to staged write: {xmp_source}"
+                )
             AtomicFS.copy_to_staged(xmp_source, staged_xmp_tmp)
         else:
-            AtomicFS.ensure_parent_dir(staged_xmp_tmp)
-            staged_xmp_tmp.write_text(_MINIMAL_XMP_TEMPLATE, encoding="utf-8")
+            AtomicFS.ensure_parent_dir(staged_xmp_tmp, mode=0o700)
+            fd = os.open(staged_xmp_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(_MINIMAL_XMP_TEMPLATE)
         self.exiftool.write_tags_staged(staged_xmp_tmp, tags, is_xmp=True)
         return AtomicFS.sha256_file(staged_xmp_tmp)
 
     def _move_and_commit_pair(
         self,
         *,
-        plan: DryRunPlan,
         row: StagingJournalRecord,
         media_src: Path,
         media_dst: Path,
@@ -435,6 +459,11 @@ class StagingTxManager:
         expected_xmp_hash: str | None,
         unlink_paths: list[Path],
     ) -> None:
+        if (xmp_src is None) != (xmp_dst is None):
+            raise ConflictAbortError(
+                f"Asymmetric XMP source/destination pairing for item {row.item_id}: "
+                f"src={xmp_src}, dst={xmp_dst}"
+            )
         for dst in (media_dst, xmp_dst):
             if dst is not None and (dst.exists() or dst.is_symlink()):
                 raise ConflictAbortError(f"Unexpected existing destination path (DEC-037): {dst}")
@@ -444,8 +473,11 @@ class StagingTxManager:
         )
         self.db.upsert_staging_journal(row_placed)
 
+        exdev_media_partial: Path | None = None
         try:
-            AtomicFS.link_no_overwrite(media_src, media_dst)
+            exdev_media_partial = AtomicFS.link_no_overwrite(
+                media_src, media_dst, keep_exdev_partial=True
+            )
         except FileExistsError as exc:
             self.db.upsert_staging_journal(
                 row_placed.model_copy(
@@ -456,11 +488,16 @@ class StagingTxManager:
                 f"Unexpected FileExistsError on media target (DEC-037): {media_dst}"
             ) from exc
 
+        exdev_xmp_partial: Path | None = None
         if xmp_dst is not None and xmp_src is not None:
             try:
-                AtomicFS.link_no_overwrite(xmp_src, xmp_dst)
+                exdev_xmp_partial = AtomicFS.link_no_overwrite(
+                    xmp_src, xmp_dst, keep_exdev_partial=True
+                )
             except FileExistsError as exc:
                 unlink_orphan_target_if_owned(media_dst, media_src, expected_media_hash)
+                if exdev_media_partial is not None:
+                    AtomicFS.unlink_if_exists(exdev_media_partial)
                 self.db.upsert_staging_journal(
                     row_placed.model_copy(
                         update={"media_target_placed": False, "updated_at": utc_now_iso()}
@@ -479,8 +516,13 @@ class StagingTxManager:
         ):
             raise VolumeIOError(f"Post-move SHA-256 verification failed for {xmp_dst}")
 
-        for old_path in unlink_paths:
-            if old_path not in {media_dst, xmp_dst}:
+        dst_res = resolved_nfc_path(media_dst)
+        xmp_dst_res = resolved_nfc_path(xmp_dst) if xmp_dst is not None else None
+        for old_path in [*unlink_paths, exdev_media_partial, exdev_xmp_partial]:
+            if old_path is None:
+                continue
+            old_res = resolved_nfc_path(old_path)
+            if old_res != dst_res and old_res != xmp_dst_res:
                 AtomicFS.unlink_if_exists(old_path)
 
         commit_journal_completion(
@@ -497,15 +539,27 @@ class StagingTxManager:
         self,
         plan: DryRunPlan,
         row: StagingJournalRecord,
+        remaining_actions: list[PlannedAction],
         error_msg: str,
         errors: list[ExecutionError],
     ) -> None:
         """AUD-003 single-file _review/corrupted/ isolation."""
         corrupted_dir = self.config.review_bucket_dir("corrupted")
         reserved_keys = {
-            normalize_nfc_casefold(p)
+            normalize_nfc_casefold(str(Path(p).resolve(strict=False)))
             for p in self.db.list_active_planned_targets(exclude_plan_token=plan.plan_token)
         }
+        # Also reserve remaining unexecuted targets from THIS plan so archive isolation
+        # cannot collide with a subsequent review_actions item (AUD-003).
+        for rem in remaining_actions:
+            reserved_keys.add(
+                normalize_nfc_casefold(str(Path(rem.target_path).resolve(strict=False)))
+            )
+            if rem.xmp_target_path is not None:
+                reserved_keys.add(
+                    normalize_nfc_casefold(str(Path(rem.xmp_target_path).resolve(strict=False)))
+                )
+
         current_path = Path(row.current_path)
         corr_media = resolve_staging_path(
             corrupted_dir, current_path.name, row.original_sha256, reserved_keys
@@ -533,9 +587,39 @@ class StagingTxManager:
         )
         self.db.upsert_staging_journal(updated)
 
-        AtomicFS.link_no_overwrite(current_path, corr_media)
+        exdev_corr_partial: Path | None = None
+        try:
+            exdev_corr_partial = AtomicFS.link_no_overwrite(
+                current_path, corr_media, keep_exdev_partial=True
+            )
+        except FileExistsError as exc:
+            self.db.upsert_staging_journal(
+                updated.model_copy(
+                    update={"media_target_placed": False, "updated_at": utc_now_iso()}
+                )
+            )
+            raise ConflictAbortError(
+                f"Unexpected FileExistsError isolating corrupted file (DEC-037): {corr_media}"
+            ) from exc
+
+        exdev_xmp_partial: Path | None = None
         if corr_xmp is not None and xmp_src is not None:
-            AtomicFS.link_no_overwrite(xmp_src, corr_xmp)
+            try:
+                exdev_xmp_partial = AtomicFS.link_no_overwrite(
+                    xmp_src, corr_xmp, keep_exdev_partial=True
+                )
+            except FileExistsError as exc:
+                unlink_orphan_target_if_owned(corr_media, current_path, row.original_sha256)
+                if exdev_corr_partial is not None:
+                    AtomicFS.unlink_if_exists(exdev_corr_partial)
+                self.db.upsert_staging_journal(
+                    updated.model_copy(
+                        update={"media_target_placed": False, "updated_at": utc_now_iso()}
+                    )
+                )
+                raise ConflictAbortError(
+                    f"Unexpected FileExistsError isolating corrupted XMP (DEC-037): {corr_xmp}"
+                ) from exc
 
         if AtomicFS.sha256_file(corr_media) != row.original_sha256:
             raise VolumeIOError(f"Corrupt quarantine hash check failed: {corr_media}")
@@ -547,9 +631,9 @@ class StagingTxManager:
             raise VolumeIOError(f"Corrupt XMP quarantine hash check failed: {corr_xmp}")
 
         # AUD-003: unlink sources BEFORE committing QUARANTINED
-        AtomicFS.unlink_if_exists(current_path)
-        if xmp_src is not None:
-            AtomicFS.unlink_if_exists(xmp_src)
+        for p in (current_path, xmp_src, exdev_corr_partial, exdev_xmp_partial):
+            if p is not None:
+                AtomicFS.unlink_if_exists(p)
 
         commit_journal_completion(
             db=self.db,
@@ -578,6 +662,7 @@ class StagingTxManager:
             p = Path(cleanup.path)
             if (
                 cleanup.kind == "os_junk"
+                and not p.is_symlink()
                 and is_os_junk(p.name)
                 and is_within_dir(p, inbox)
                 and AtomicFS.unlink_if_exists(p)

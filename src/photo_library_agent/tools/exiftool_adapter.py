@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -15,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from photo_library_agent.errors import VolumeIOError
+from photo_library_agent.errors import ExternalToolError, VolumeIOError
 from photo_library_agent.tools.magic_bytes import RAW_EXTS, VIDEO_LEGACY_EXTS
 
 
@@ -27,7 +28,7 @@ class ExifToolUnsupportedTagError(RuntimeError):
     """Unsupported write tag/container (triggers DEC-030 .xmp fallback on .png/.3gp)."""
 
 
-class ExifToolCorruptedFileError(RuntimeError):
+class ExifToolCorruptedFileError(ExternalToolError):
     """Per-file corruption or unreadable container (isolates item to _review/corrupted/)."""
 
 
@@ -36,6 +37,7 @@ class ExifToolDisallowedMutationError(ValueError):
 
 
 _NON_MUTATED_MEDIA_EXTS = RAW_EXTS | VIDEO_LEGACY_EXTS
+_VALID_TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$")
 
 _SYSTEM_IO_RE = re.compile(
     r"(?:no space left on device|permission denied|read-only file system|"
@@ -115,17 +117,24 @@ class _StreamReader:
         try:
             for line in iter(self._stream.readline, ""):
                 self._queue.put(line)
+        except (OSError, ValueError):
+            pass
         finally:
             self._queue.put(None)
 
-    def read_until_sentinel(self, sentinel: str, timeout: float) -> list[str]:
+    def join(self, timeout: float = 0.5) -> None:
+        self._thread.join(timeout=timeout)
+
+    def read_until_sentinel(self, sentinel: str, deadline: float) -> list[str]:
         lines: list[str] = []
-        deadline = time.monotonic() + timeout
         while True:
-            deadline_remaining = deadline - time.monotonic()
-            if deadline_remaining <= 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(f"ExifTool timed out waiting for {sentinel}")
-            item = self._queue.get(timeout=deadline_remaining)
+            try:
+                item = self._queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(f"ExifTool timed out waiting for {sentinel}") from exc
             if item is None:
                 raise RuntimeError("ExifTool process stream closed unexpectedly.")
             if item.strip() == sentinel:
@@ -170,22 +179,27 @@ class ExifToolBatchAdapter:
             "-charset",
             "iptc=UTF8",
         ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise ExternalToolError(f"Failed to start {self.executable}: {exc}") from exc
         assert self._proc.stdout is not None and self._proc.stderr is not None
         self._stdout_reader = _StreamReader(self._proc.stdout)
         self._stderr_reader = _StreamReader(self._proc.stderr)
 
     def close(self) -> None:
         proc = self._proc
+        stdout_reader = self._stdout_reader
+        stderr_reader = self._stderr_reader
         if proc is None:
             return
         self._proc = None
@@ -202,8 +216,12 @@ class ExifToolBatchAdapter:
         finally:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
-                    with contextlib.suppress(OSError):
+                    with contextlib.suppress(OSError, ValueError):
                         stream.close()
+            if stdout_reader is not None:
+                stdout_reader.join(0.2)
+            if stderr_reader is not None:
+                stderr_reader.join(0.2)
 
     def _restart(self) -> None:
         self.close()
@@ -222,39 +240,51 @@ class ExifToolBatchAdapter:
         assert self._stdout_reader is not None and self._stderr_reader is not None
 
         exec_id = next(self._counter)
-        sentinel = f"{{ready{exec_id}}}"
-        payload_lines = [*args, "-echo4", sentinel, f"-execute{exec_id}\n"]
+        tok = f"{exec_id}{secrets.randbelow(10**12):012d}"
+        sentinel = f"{{ready{tok}}}"
+        payload_lines = [
+            *args,
+            "-echo4",
+            sentinel,
+            f"-execute{tok}\n",
+        ]
         self._proc.stdin.write("\n".join(payload_lines))
         self._proc.stdin.flush()
 
-        stdout_lines = self._stdout_reader.read_until_sentinel(sentinel, timeout=timeout)
-        stderr_lines = self._stderr_reader.read_until_sentinel(sentinel, timeout=timeout)
+        deadline = time.monotonic() + timeout
+        stdout_lines = self._stdout_reader.read_until_sentinel(sentinel, deadline)
+        stderr_lines = self._stderr_reader.read_until_sentinel(sentinel, deadline)
         return "".join(stdout_lines), "".join(stderr_lines)
 
     def _read_single_direct_execve(self, path: Path) -> dict[str, Any]:
         """Fallback for paths with \\n or \\r (never streamed onto -@ - stdin)."""
         abs_path = _canonicalize_for_execve(path)
-        proc = subprocess.run(
-            [
-                self.executable,
-                "-charset",
-                "filename=UTF8",
-                "-charset",
-                "iptc=UTF8",
-                "-G1",
-                "-a",
-                "-s",
-                "-n",
-                "-json",
-                abs_path,
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.chunk_timeout_sec,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    self.executable,
+                    "-charset",
+                    "filename=UTF8",
+                    "-charset",
+                    "iptc=UTF8",
+                    "-G1",
+                    "-a",
+                    "-s",
+                    "-n",
+                    "-json",
+                    abs_path,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.chunk_timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ExifToolCorruptedFileError(f"ExifTool timed out reading {path}") from exc
+        except OSError as exc:
+            raise ExternalToolError(f"Failed executing {self.executable}: {exc}") from exc
         err = classify_exiftool_error(proc.stderr, proc.returncode)
         if err is not None:
             raise err
@@ -314,6 +344,9 @@ class ExifToolBatchAdapter:
         errors: dict[Path, Exception],
     ) -> None:
         cmd_args = ["-G1", "-a", "-s", "-n", "-json", *(abs_p for _, abs_p in chunk)]
+        chunk_failed = False
+        stdout_text = ""
+        stderr_text = ""
         with self._lock:
             try:
                 stdout_text, stderr_text = self._execute_stay_open(
@@ -321,8 +354,12 @@ class ExifToolBatchAdapter:
                 )
             except (TimeoutError, RuntimeError, OSError):
                 self._restart()
-                self._fallback_single_reads(chunk, results, errors)
-                return
+                chunk_failed = True
+
+        # Always fall back OUTSIDE self._lock to avoid self-deadlock
+        if chunk_failed:
+            self._fallback_single_reads(chunk, results, errors)
+            return
 
         if stderr_text.strip():
             classified = classify_exiftool_error(stderr_text)
@@ -413,15 +450,16 @@ class ExifToolBatchAdapter:
 
         tag_args: list[str] = ["-overwrite_original"]
         for key, value in tags.items():
-            if _has_line_control_chars(key) or _has_line_control_chars(value):
+            if not _VALID_TAG_KEY_RE.match(key):
+                raise ValueError(f"Invalid ExifTool tag key: {key!r}")
+            if _has_line_control_chars(value):
                 raise ValueError(f"Control character forbidden in ExifTool tag {key!r}")
-            clean_key = key.lstrip("-@")
-            tag_args.append(f"-{clean_key}={value}")
+            tag_args.append(f"-{key}={value}")
         tag_args.append(abs_path)
 
         with self._lock:
             try:
-                _stdout_text, stderr_text = self._execute_stay_open(
+                stdout_text, stderr_text = self._execute_stay_open(
                     tag_args, timeout=self.chunk_timeout_sec
                 )
             except (TimeoutError, RuntimeError, OSError) as exc:
@@ -433,6 +471,10 @@ class ExifToolBatchAdapter:
         classified = classify_exiftool_error(stderr_text)
         if classified is not None:
             raise classified
+        if "0 image files updated" in stdout_text:
+            raise ExifToolCorruptedFileError(
+                f"ExifTool updated 0 files for {staged_path}: {stdout_text.strip()}"
+            )
 
     @staticmethod
     def _cleanup_exiftool_temps(staged_path: Path) -> None:
@@ -446,12 +488,19 @@ class ExifToolBatchAdapter:
         """Extract embedded PreviewImage or JpgFromRaw bytes without Bayer demosaic."""
         abs_path = _canonicalize_for_execve(raw_path)
         for tag in ("-PreviewImage", "-JpgFromRaw"):
-            proc = subprocess.run(
-                [self.executable, "-b", tag, abs_path],
-                capture_output=True,
-                timeout=self.chunk_timeout_sec,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [self.executable, "-b", tag, abs_path],
+                    capture_output=True,
+                    timeout=self.chunk_timeout_sec,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ExifToolCorruptedFileError(
+                    f"ExifTool timed out extracting preview for {raw_path}"
+                ) from exc
+            except OSError as exc:
+                raise ExternalToolError(f"Failed executing {self.executable}: {exc}") from exc
             err = classify_exiftool_error(
                 proc.stderr.decode("utf-8", errors="replace"), proc.returncode
             )

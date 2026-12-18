@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from photo_library_agent.config import RuntimeConfig
+from photo_library_agent.config import RuntimeConfig, parse_timezone_spec
 from photo_library_agent.contracts import (
     ArchiveItemRecord,
     DryRunPlan,
@@ -20,6 +20,7 @@ from photo_library_agent.contracts import (
     ReconcileReport,
 )
 from photo_library_agent.db.store import LibraryDB, utc_now_iso
+from photo_library_agent.errors import PolicyError, VolumeIOError
 from photo_library_agent.guardrails.policy import GuardrailsPolicy
 from photo_library_agent.pipeline.crash_reconcile import CrashReconcileService
 from photo_library_agent.pipeline.planner import (
@@ -66,16 +67,40 @@ class PhotoLibraryCore:
         if self._owns_db:
             self.db.close()
 
-    def reconcile(self) -> ReconcileReport:
+    def reconcile(
+        self,
+        on_progress: Callable[[ProgressEvent], None] | None = None,
+    ) -> ReconcileReport:
         """Acquire .agent.lock and execute Crash-Reconcile Steps 0-3."""
         with self.guardrails.acquire_flock():
-            return self.reconciler.reconcile_all()
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        stage="reconcile",
+                        processed_count=0,
+                        total_count=1,
+                        current_item=None,
+                        message="Running Crash-Reconcile Steps 0-3.",
+                    )
+                )
+            report = self.reconciler.reconcile_all()
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        stage="reconcile",
+                        processed_count=1,
+                        total_count=1,
+                        current_item=None,
+                        message="Crash-Reconcile completed.",
+                    )
+                )
+            return report
 
     def index_archive(
         self,
         on_progress: Callable[[ProgressEvent], None] | None = None,
     ) -> IndexStats:
-        """Run Crash-Reconcile First, then increment read-only <ARCHIVE_ROOT> index."""
+        """Run Crash-Reconcile First, then incrementally index <ARCHIVE_ROOT> read-only."""
         started = time.monotonic()
         with self.guardrails.acquire_flock():
             self.reconciler.reconcile_all()
@@ -84,7 +109,6 @@ class PhotoLibraryCore:
             new_indexed = 0
             skipped_unchanged = 0
             corrupt_logged = 0
-            total_files = 0
             now = utc_now_iso()
 
             walked = list(self.archive_fs.walk_archive())
@@ -95,44 +119,68 @@ class PhotoLibraryCore:
             ]
             total_files = len(media_entries)
 
-            for idx, (rel_path, abs_p, st) in enumerate(media_entries, start=1):
-                seen_paths.add(rel_path)
-                prev = existing.get(rel_path)
-                if prev is not None and prev.size == st.st_size and prev.mtime == st.st_mtime_ns:
-                    skipped_unchanged += 1
-                    continue
+            with self.db.transaction():
+                for idx, (rel_path, abs_p, st) in enumerate(media_entries, start=1):
+                    seen_paths.add(rel_path)
+                    prev = existing.get(rel_path)
+                    if (
+                        prev is not None
+                        and prev.size == st.st_size
+                        and prev.mtime == st.st_mtime_ns
+                    ):
+                        skipped_unchanged += 1
+                        continue
 
-                if on_progress is not None:
-                    on_progress(
-                        ProgressEvent(
-                            stage="index_archive",
-                            processed_count=idx,
-                            total_count=total_files,
-                            current_item=rel_path,
-                            message=f"Indexing archive file: {rel_path}",
+                    if on_progress is not None:
+                        on_progress(
+                            ProgressEvent(
+                                stage="index_archive",
+                                processed_count=idx,
+                                total_count=total_files,
+                                current_item=rel_path,
+                                message=f"Indexing archive file: {rel_path}",
+                            )
                         )
+
+                    ext = abs_p.suffix.lower()
+                    media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
+                    try:
+                        sha = self.archive_fs.sha256_file(rel_path)
+                        is_unreadable = False
+                        error_note = None
+                    except VolumeIOError:
+                        raise
+                    except (OSError, PolicyError) as exc:
+                        sha = ""
+                        is_unreadable = True
+                        error_note = str(exc)
+                        corrupt_logged += 1
+
+                    record = ArchiveItemRecord(
+                        path=rel_path,
+                        media_type=media_type,
+                        format_ext=ext,
+                        size=st.st_size,
+                        mtime=st.st_mtime_ns,
+                        original_sha256=sha,
+                        date_precision="legacy_unparsed",
+                        date_source="archive_path",
+                        is_unreadable=is_unreadable,
+                        error_note=error_note,
+                        updated_at=now,
                     )
+                    self.db.upsert_archive_item(record)
+                    if not is_unreadable:
+                        new_indexed += 1
 
-                ext = abs_p.suffix.lower()
-                sha = self.archive_fs.sha256_file(rel_path)
-                media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
-                record = ArchiveItemRecord(
-                    path=rel_path,
-                    media_type=media_type,
-                    format_ext=ext,
-                    size=st.st_size,
-                    mtime=st.st_mtime_ns,
-                    original_sha256=sha,
-                    date_precision="legacy_unparsed",
-                    date_source="archive_path",
-                    updated_at=now,
-                )
-                self.db.upsert_archive_item(record)
-                new_indexed += 1
+                stale_paths = [p for p in existing if p not in seen_paths]
+                pruned_deleted = self.db.delete_archive_items_by_paths(stale_paths)
+                if new_indexed > 0 or pruned_deleted > 0 or corrupt_logged > 0:
+                    index_version = self.db.increment_index_version(last_scan_at=now)
+                else:
+                    self.db.update_last_scan_at(now)
+                    index_version = self.db.get_index_metadata().index_version
 
-            stale_paths = [p for p in existing if p not in seen_paths]
-            pruned_deleted = self.db.delete_archive_items_by_paths(stale_paths)
-            new_version = self.db.increment_index_version(last_scan_at=now)
             return IndexStats(
                 total_files=total_files,
                 new_indexed=new_indexed,
@@ -140,8 +188,19 @@ class PhotoLibraryCore:
                 pruned_deleted=pruned_deleted,
                 corrupt_logged=corrupt_logged,
                 duration_sec=round(time.monotonic() - started, 4),
-                index_version=new_version,
+                index_version=index_version,
             )
+
+    def _effective_config(self, batch_tz: str | None) -> RuntimeConfig:
+        if batch_tz is None:
+            return self.config
+        parse_timezone_spec(batch_tz)
+        return RuntimeConfig(
+            archive_root=self.config.archive_root,
+            staging_root=self.config.staging_root,
+            data_dir=self.config.data_dir,
+            batch_tz=batch_tz,
+        )
 
     def plan_inbox_ingest(
         self,
@@ -149,11 +208,7 @@ class PhotoLibraryCore:
         on_progress: Callable[[ProgressEvent], None] | None = None,
     ) -> DryRunPlan:
         """Acquire .agent.lock, reconcile, run read-only planning, and release lock."""
-        effective_cfg = (
-            self.config.model_copy(update={"batch_tz": batch_tz})
-            if batch_tz is not None
-            else self.config
-        )
+        effective_cfg = self._effective_config(batch_tz)
         with self.guardrails.acquire_flock():
             self.reconciler.reconcile_all()
             return plan_inbox(
@@ -192,11 +247,7 @@ class PhotoLibraryCore:
         on_progress: Callable[[ProgressEvent], None] | None = None,
     ) -> DryRunPlan:
         """Acquire .agent.lock, reconcile, validate NeedsDate resolution, and emit DryRunPlan."""
-        effective_cfg = (
-            self.config.model_copy(update={"batch_tz": batch_tz})
-            if batch_tz is not None
-            else self.config
-        )
+        effective_cfg = self._effective_config(batch_tz)
         with self.guardrails.acquire_flock():
             self.reconciler.reconcile_all()
             batch = filter_needs_date_items(self.db, selection)

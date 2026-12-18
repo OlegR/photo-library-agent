@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -14,6 +16,7 @@ from photo_library_agent.contracts import (
     DryRunPlan,
     NeedsDateBatch,
     NeedsDateFilter,
+    NeedsDateItem,
     NeedsDateResolution,
     PlannedAction,
     PlanWarning,
@@ -24,7 +27,7 @@ from photo_library_agent.contracts import (
 from photo_library_agent.db.store import LibraryDB
 from photo_library_agent.errors import PolicyError
 from photo_library_agent.guardrails.policy import GuardrailsPolicy
-from photo_library_agent.pipeline.naming import resolve_staging_path
+from photo_library_agent.pipeline.naming import collect_existing_dir_keys, resolve_staging_path
 from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.fs_tx import AtomicFS
 from photo_library_agent.tools.magic_bytes import (
@@ -48,15 +51,44 @@ def plan_inbox(
     review_actions: list[PlannedAction] = []
     warnings: list[PlanWarning] = []
     reserved_keys: set[str] = set()
+    existing_dir_cache: dict[Path, set[str]] = {}
+
+    def _quarantine_dest(bucket: ReviewBucket, name: str, sha: str) -> Path:
+        bucket_dir = config.review_bucket_dir(bucket)
+        if bucket_dir not in existing_dir_cache:
+            existing_dir_cache[bucket_dir] = collect_existing_dir_keys(bucket_dir)
+        return resolve_staging_path(
+            bucket_dir, name, sha, reserved_keys, existing_keys=existing_dir_cache[bucket_dir]
+        )
 
     candidate_files: list[Path] = []
     if inbox.exists():
-        for root, dirs, files in os.walk(inbox):
+        for root, dirs, files in os.walk(inbox, followlinks=False):
             dirs.sort()
             files.sort()
             root_p = Path(root)
             for name in files:
                 fp = root_p / name
+                try:
+                    lst = fp.lstat()
+                except OSError:
+                    warnings.append(
+                        PlanWarning(
+                            code="unreadable_inbox_entry",
+                            message="Skipped unreadable directory entry.",
+                            path=str(fp),
+                        )
+                    )
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    warnings.append(
+                        PlanWarning(
+                            code="symlink_or_special_skipped",
+                            message="Skipped symlink or non-regular file in _inbox/.",
+                            path=str(fp),
+                        )
+                    )
+                    continue
                 guardrails.assert_within_sandbox(fp, inbox)
                 if is_os_junk(name):
                     cleanup_actions.append(CleanupAction(path=str(fp)))
@@ -93,8 +125,8 @@ def plan_inbox(
 
         bucket: ReviewBucket = "corrupted" if magic.status == "corrupted" else "unsupported"
         sha = AtomicFS.sha256_file(fp)
-        st = fp.stat()
-        dest = resolve_staging_path(config.review_bucket_dir(bucket), fp.name, sha, reserved_keys)
+        st = fp.lstat()
+        dest = _quarantine_dest(bucket, fp.name, sha)
         review_actions.append(
             PlannedAction(
                 item_id=str(uuid.uuid4()),
@@ -115,10 +147,8 @@ def plan_inbox(
         for fp in valid_media:
             if fp in err_map:
                 sha = AtomicFS.sha256_file(fp)
-                st = fp.stat()
-                dest = resolve_staging_path(
-                    config.review_bucket_dir("corrupted"), fp.name, sha, reserved_keys
-                )
+                st = fp.lstat()
+                dest = _quarantine_dest("corrupted", fp.name, sha)
                 review_actions.append(
                     PlannedAction(
                         item_id=str(uuid.uuid4()),
@@ -135,10 +165,8 @@ def plan_inbox(
                 )
             elif not verify_exiftool_container_match(fp.suffix.lower(), tags_map[fp]):
                 sha = AtomicFS.sha256_file(fp)
-                st = fp.stat()
-                dest = resolve_staging_path(
-                    config.review_bucket_dir("unsupported"), fp.name, sha, reserved_keys
-                )
+                st = fp.lstat()
+                dest = _quarantine_dest("unsupported", fp.name, sha)
                 review_actions.append(
                     PlannedAction(
                         item_id=str(uuid.uuid4()),
@@ -243,10 +271,6 @@ def plan_reentry(
 
 def filter_needs_date_items(db: LibraryDB, filter_criteria: NeedsDateFilter) -> NeedsDateBatch:
     """Query active NEEDS_DATE rows from staging_journal matching filter_criteria."""
-    import json
-
-    from photo_library_agent.contracts import NeedsDateItem
-
     rows = db.list_staging_journal_by_states(["NEEDS_DATE"])
     matched: list[NeedsDateItem] = []
     id_set = set(filter_criteria.item_ids) if filter_criteria.item_ids else None

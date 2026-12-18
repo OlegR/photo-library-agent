@@ -19,34 +19,45 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO_ROOT / "src" / "photo_library_agent"
 
 
-def _collect_imports(py_file: Path) -> set[str]:
+def _collect_imports(py_file: Path) -> tuple[set[str], set[tuple[str, str]]]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     imported: set[str] = set()
+    imported_names: set[tuple[str, str]] = set()
+    rel_parts = py_file.relative_to(PKG_ROOT.parent).parts[:-1]
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 imported.add(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module is not None:
-            imported.add(node.module)
-    return imported
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if node.level > 0:
+                base = rel_parts[: len(rel_parts) - node.level + 1]
+                full_mod = ".".join((*base, mod)) if mod else ".".join(base)
+            else:
+                full_mod = mod
+            imported.add(full_mod)
+            for alias in node.names:
+                imported_names.add((full_mod, alias.name))
+    return imported, imported_names
 
 
-def _collect_attr_calls(py_file: Path) -> set[tuple[str, str]]:
+def _collect_call_methods(py_file: Path) -> tuple[set[tuple[str, str]], set[str]]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-    calls: set[tuple[str, str]] = set()
+    named_calls: set[tuple[str, str]] = set()
+    attr_methods: set[str] = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-        ):
-            calls.add((node.func.value.id, node.func.attr))
-    return calls
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr_methods.add(node.func.attr)
+            if isinstance(node.func.value, ast.Name):
+                named_calls.add((node.func.value.id, node.func.attr))
+    return named_calls, attr_methods
 
 
 def test_cli_import_boundary() -> None:
     """CLI must communicate strictly via PhotoLibraryCore & Guardrails/Errors (ADR-003)."""
     forbidden_prefixes = (
+        "os",
         "sqlite3",
         "subprocess",
         "shutil",
@@ -55,25 +66,35 @@ def test_cli_import_boundary() -> None:
         "photo_library_agent.pipeline",
     )
     forbidden_os_calls = {("os", "unlink"), ("os", "remove"), ("os", "replace"), ("os", "link")}
+    forbidden_methods = {"unlink", "rmdir", "replace", "rename", "write_bytes", "write_text"}
 
     cli_files = sorted((PKG_ROOT / "cli").glob("*.py"))
     assert cli_files
     for py_file in cli_files:
-        imports = _collect_imports(py_file)
+        imports, imported_names = _collect_imports(py_file)
         for imp in imports:
             for prefix in forbidden_prefixes:
                 assert not (imp == prefix or imp.startswith(f"{prefix}.")), (
                     f"{py_file.name} illegally imports {imp}"
                 )
-        attr_calls = _collect_attr_calls(py_file)
-        overlap = attr_calls & forbidden_os_calls
+        for mod, name in imported_names:
+            for prefix in forbidden_prefixes:
+                assert not (mod == prefix or mod.startswith(f"{prefix}.")), (
+                    f"{py_file.name} illegally imports {name} from {mod}"
+                )
+        named_calls, attr_methods = _collect_call_methods(py_file)
+        overlap = named_calls & forbidden_os_calls
         assert not overlap, f"{py_file.name} illegally calls OS mutation primitive: {overlap}"
+        method_overlap = attr_methods & forbidden_methods
+        assert not method_overlap, (
+            f"{py_file.name} illegally invokes mutating FS method(s): {method_overlap}"
+        )
 
 
 def test_layered_dependency_dag() -> None:
-    """Enforce acyclic layered boundaries across db, tools, and guardrails."""
+    """Enforce acyclic layered boundaries across db, tools, guardrails, and pipeline."""
     for py_file in (PKG_ROOT / "db").glob("*.py"):
-        imports = _collect_imports(py_file)
+        imports, _ = _collect_imports(py_file)
         for imp in imports:
             assert not imp.startswith(
                 (
@@ -86,7 +107,7 @@ def test_layered_dependency_dag() -> None:
             ), f"db/{py_file.name} violates layer boundary importing {imp}"
 
     for py_file in (PKG_ROOT / "tools").glob("*.py"):
-        imports = _collect_imports(py_file)
+        imports, _ = _collect_imports(py_file)
         for imp in imports:
             assert not imp.startswith(
                 (
@@ -99,7 +120,7 @@ def test_layered_dependency_dag() -> None:
             ), f"tools/{py_file.name} violates layer boundary importing {imp}"
 
     for py_file in (PKG_ROOT / "guardrails").glob("*.py"):
-        imports = _collect_imports(py_file)
+        imports, _ = _collect_imports(py_file)
         for imp in imports:
             assert not imp.startswith(
                 (
@@ -109,6 +130,16 @@ def test_layered_dependency_dag() -> None:
                     "photo_library_agent.tools",
                 )
             ), f"guardrails/{py_file.name} violates layer boundary importing {imp}"
+
+    for py_file in (PKG_ROOT / "pipeline").glob("*.py"):
+        imports, _ = _collect_imports(py_file)
+        for imp in imports:
+            assert not imp.startswith(
+                (
+                    "photo_library_agent.cli",
+                    "photo_library_agent.core",
+                )
+            ), f"pipeline/{py_file.name} violates layer boundary importing {imp}"
 
 
 def test_readonly_archive_fs_exposes_zero_mutating_methods() -> None:
@@ -161,7 +192,8 @@ def test_no_m12_stubs_in_m11() -> None:
         cmd.name or (cmd.callback.__name__ if cmd.callback else "")
         for cmd in app.registered_commands
     }
-    assert "prefs" not in cmd_names
+    group_names = {grp.name or "" for grp in app.registered_groups}
+    assert "prefs" not in cmd_names and "prefs" not in group_names
     assert "chat" not in cmd_names
 
 

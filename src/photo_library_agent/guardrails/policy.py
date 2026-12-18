@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
+import stat
+import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -20,6 +23,7 @@ from photo_library_agent.contracts import (
 from photo_library_agent.db.store import LibraryDB
 from photo_library_agent.errors import (
     ConflictAbortError,
+    ExternalToolError,
     LockBusyError,
     PlanStaleError,
     PolicyError,
@@ -28,12 +32,25 @@ from photo_library_agent.errors import (
 
 __all__ = [
     "ConflictAbortError",
+    "ExternalToolError",
     "GuardrailsPolicy",
     "LockBusyError",
     "PlanStaleError",
     "PolicyError",
     "VolumeIOError",
 ]
+
+_VOLUME_IO_ERRNOS = frozenset(
+    {
+        errno.ENOSPC,
+        errno.EIO,
+        errno.EROFS,
+        errno.EACCES,
+        errno.EPERM,
+        errno.EDQUOT,
+        errno.ENXIO,
+    }
+)
 
 
 class GuardrailsPolicy:
@@ -75,7 +92,9 @@ class GuardrailsPolicy:
                 raise PolicyError(
                     f"data_dir ({dat}) must reside strictly outside archive_root ({arc})."
                 )
-            for forbidden_sub in ("_inbox", "_needs_date", "_review"):
+            if dat == stg:
+                raise PolicyError(f"data_dir ({dat}) must not equal staging_root ({stg}).")
+            for forbidden_sub in ("_inbox", "_needs_date", "_review", ".tmp_staging"):
                 sub_dir = stg / forbidden_sub
                 if dat == sub_dir or dat.is_relative_to(sub_dir):
                     raise PolicyError(
@@ -95,8 +114,13 @@ class GuardrailsPolicy:
     def acquire_flock(self) -> Iterator[None]:
         """Acquire exclusive non-blocking flock on <STAGING_ROOT>/.agent.lock."""
         lock_path = self.config.lock_file
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError as exc:
+            if exc.errno in _VOLUME_IO_ERRNOS:
+                raise VolumeIOError(f"Cannot open lock file {lock_path}: {exc}") from exc
+            raise
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -114,7 +138,7 @@ class GuardrailsPolicy:
         inbox = self.config.inbox_dir
         if not inbox.exists():
             return snapshots
-        for root, dirs, files in os.walk(inbox):
+        for root, dirs, files in os.walk(inbox, followlinks=False):
             dirs.sort()
             files.sort()
             root_path = Path(root)
@@ -122,14 +146,20 @@ class GuardrailsPolicy:
                 if is_os_junk(name):
                     continue
                 fp = root_path / name
+                try:
+                    lst = fp.lstat()
+                except OSError:
+                    continue
+                # Skip symlinks & non-regular files (FIFOs, sockets) safely without dereferencing
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
                 self.assert_within_sandbox(fp, inbox)
-                st = fp.stat()
                 snapshots.append(
                     ScopedFileSnapshot(
                         path=str(fp),
                         normalized_key=normalize_nfc_casefold(str(fp)),
-                        size=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
+                        size=lst.st_size,
+                        mtime_ns=lst.st_mtime_ns,
                         scope_root="inbox",
                     )
                 )
@@ -142,34 +172,37 @@ class GuardrailsPolicy:
     ) -> list[ScopedFileSnapshot]:
         """Capture exact (path, normalized_key, size, mtime_ns) snapshot for StalenessGuard."""
         snapshots: list[ScopedFileSnapshot] = []
-        seen_keys: set[str] = set()
+        seen_paths: set[str] = set()
 
         if mode == "INBOX":
             for snap in self._walk_inbox_files():
-                if snap.normalized_key not in seen_keys:
-                    seen_keys.add(snap.normalized_key)
+                if snap.path not in seen_paths:
+                    seen_paths.add(snap.path)
                     snapshots.append(snap)
 
         needs_dir = self.config.needs_date_dir
         for nd_path in sorted(needs_date_paths, key=lambda p: str(p)):
-            if not nd_path.exists() or not nd_path.is_file():
-                continue
             self.assert_within_sandbox(nd_path, needs_dir)
-            st = nd_path.stat()
-            norm_key = normalize_nfc_casefold(str(nd_path))
-            if norm_key not in seen_keys:
-                seen_keys.add(norm_key)
+            try:
+                lst = nd_path.lstat()
+            except OSError as exc:
+                raise PolicyError(f"Selected _needs_date file missing: {nd_path}") from exc
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise PolicyError(f"Selected _needs_date path is not a regular file: {nd_path}")
+            nd_str = str(nd_path)
+            if nd_str not in seen_paths:
+                seen_paths.add(nd_str)
                 snapshots.append(
                     ScopedFileSnapshot(
-                        path=str(nd_path),
-                        normalized_key=norm_key,
-                        size=st.st_size,
-                        mtime_ns=st.st_mtime_ns,
+                        path=nd_str,
+                        normalized_key=normalize_nfc_casefold(nd_str),
+                        size=lst.st_size,
+                        mtime_ns=lst.st_mtime_ns,
                         scope_root="needs_date",
                     )
                 )
 
-        snapshots.sort(key=lambda item: item.normalized_key)
+        snapshots.sort(key=lambda item: (item.normalized_key, item.path))
         return snapshots
 
     def verify_and_lock_plan(
@@ -178,7 +211,7 @@ class GuardrailsPolicy:
         plan_token: str,
         now: datetime | None = None,
     ) -> DryRunPlan:
-        """Verify TTL, index_version, source_scope, destination non-existence; lock EXECUTING."""
+        """Verify TTL, index_version, sandbox paths, source_scope, targets; lock EXECUTING."""
         current_time = now or datetime.now(UTC)
         record = db.get_dry_run_plan(plan_token)
         if record is None:
@@ -203,6 +236,7 @@ class GuardrailsPolicy:
                 f"Archive index_version drifted ({plan.index_version} -> {meta.index_version})."
             )
 
+        self._verify_plan_sandbox_paths(db, plan)
         self._verify_source_scope(db, plan)
         self._verify_targets_absent(db, plan)
 
@@ -210,28 +244,70 @@ class GuardrailsPolicy:
             raise PlanStaleError(f"Failed to lock DryRunPlan {plan_token} for execution.")
         return plan
 
+    def _verify_plan_sandbox_paths(self, db: LibraryDB, plan: DryRunPlan) -> None:
+        staging_root = self.config.resolved_staging_root
+        archive_root = self.config.resolved_archive_root
+        inbox_dir = self.config.inbox_dir
+        needs_dir = self.config.needs_date_dir
+        review_dir = self.config.review_dir
+
+        try:
+            for action in plan.all_actions:
+                uuid.UUID(action.item_id)
+                self.assert_within_sandbox(Path(action.source_path), staging_root)
+                self.assert_within_sandbox(Path(action.current_path), staging_root)
+                if action.xmp_source_path is not None:
+                    self.assert_within_sandbox(Path(action.xmp_source_path), staging_root)
+
+                target_p = Path(action.target_path)
+                if action.planned_action == "ARCHIVE":
+                    self.assert_within_sandbox(target_p, archive_root)
+                elif action.planned_action == "NEEDS_DATE":
+                    self.assert_within_sandbox(target_p, needs_dir)
+                else:
+                    self.assert_within_sandbox(target_p, review_dir)
+
+                if action.xmp_target_path is not None:
+                    xmp_t = Path(action.xmp_target_path)
+                    if not (
+                        xmp_t.resolve(strict=False).is_relative_to(archive_root)
+                        or xmp_t.resolve(strict=False).is_relative_to(needs_dir)
+                        or xmp_t.resolve(strict=False).is_relative_to(review_dir)
+                    ):
+                        raise PolicyError(f"XMP target escapes allowed roots: {xmp_t}")
+
+            for cleanup in plan.cleanup_actions:
+                self.assert_within_sandbox(Path(cleanup.path), inbox_dir)
+        except (ValueError, PolicyError) as exc:
+            db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
+            raise PolicyError(f"Invalid DryRunPlan sandbox/UUID payload: {exc}") from exc
+
     def _verify_source_scope(self, db: LibraryDB, plan: DryRunPlan) -> None:
-        expected_map = {
-            snap.normalized_key: (snap.size, snap.mtime_ns) for snap in plan.source_scope
-        }
+        expected_map = {snap.path: (snap.size, snap.mtime_ns) for snap in plan.source_scope}
 
         actual_map: dict[str, tuple[int, int]] = {}
         if plan.mode == "INBOX":
             for snap in self._walk_inbox_files():
-                actual_map[snap.normalized_key] = (snap.size, snap.mtime_ns)
+                actual_map[snap.path] = (snap.size, snap.mtime_ns)
 
         needs_dir = self.config.needs_date_dir
         for snap in plan.source_scope:
             if snap.scope_root == "needs_date":
                 p = Path(snap.path)
-                if not p.is_file():
+                self.assert_within_sandbox(p, needs_dir)
+                try:
+                    lst = p.lstat()
+                except OSError as exc:
                     db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
                     raise PlanStaleError(
                         f"Scoped _needs_date file missing prior to execution: {snap.path}"
+                    ) from exc
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
+                    raise PlanStaleError(
+                        f"Scoped _needs_date path is not a regular file: {snap.path}"
                     )
-                self.assert_within_sandbox(p, needs_dir)
-                st = p.stat()
-                actual_map[snap.normalized_key] = (st.st_size, st.st_mtime_ns)
+                actual_map[snap.path] = (lst.st_size, lst.st_mtime_ns)
 
         if actual_map != expected_map:
             db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")

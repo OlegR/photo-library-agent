@@ -29,13 +29,14 @@ def is_within_dir(path: Path, root: Path) -> bool:
 
 
 def collect_existing_dir_keys(dest_dir: Path) -> set[str]:
-    """Scan existing entries in dest_dir into NFC().casefold() keys."""
+    """Scan existing entries in resolved dest_dir into NFC().casefold() keys."""
+    resolved_dir = dest_dir.resolve(strict=False)
     keys: set[str] = set()
-    if not dest_dir.exists():
+    if not resolved_dir.exists():
         return keys
-    with os.scandir(dest_dir) as entries:
+    with os.scandir(resolved_dir) as entries:
         for entry in entries:
-            keys.add(normalize_nfc_casefold(str(dest_dir / entry.name)))
+            keys.add(normalize_nfc_casefold(str(resolved_dir / entry.name)))
     return keys
 
 
@@ -44,28 +45,32 @@ def resolve_staging_path(
     filename: str,
     sha256: str,
     reserved_keys: set[str],
+    existing_keys: set[str] | None = None,
 ) -> Path:
     """Resolve collision-safe path in flat _needs_date/ or _review/* (domain_rules.md §3).
 
     Tries <stem><ext>, then <stem>__<sha[:6]><ext>, then <stem>__<sha[:6]>_01<ext>, _02...
     Updates reserved_keys in place using NFC().casefold() for APFS parity.
     """
-    existing_keys = collect_existing_dir_keys(dest_dir)
-    all_taken = reserved_keys | existing_keys
+    resolved_dir = dest_dir.resolve(strict=False)
+    disk_keys = (
+        existing_keys if existing_keys is not None else collect_existing_dir_keys(resolved_dir)
+    )
+    all_taken = reserved_keys | disk_keys
 
     nfc_name = normalize_nfc(filename)
     parsed = Path(nfc_name)
     stem = parsed.stem
     suffix = parsed.suffix.lower()
 
-    candidate = dest_dir / f"{stem}{suffix}"
+    candidate = resolved_dir / f"{stem}{suffix}"
     cand_key = normalize_nfc_casefold(str(candidate))
     if cand_key not in all_taken:
         reserved_keys.add(cand_key)
         return candidate
 
     prefix6 = sha256[:6].lower()
-    hashed = dest_dir / f"{stem}__{prefix6}{suffix}"
+    hashed = resolved_dir / f"{stem}__{prefix6}{suffix}"
     hashed_key = normalize_nfc_casefold(str(hashed))
     if hashed_key not in all_taken:
         reserved_keys.add(hashed_key)
@@ -73,7 +78,7 @@ def resolve_staging_path(
 
     counter = 1
     while True:
-        numbered = dest_dir / f"{stem}__{prefix6}_{counter:02d}{suffix}"
+        numbered = resolved_dir / f"{stem}__{prefix6}_{counter:02d}{suffix}"
         numbered_key = normalize_nfc_casefold(str(numbered))
         if numbered_key not in all_taken:
             reserved_keys.add(numbered_key)

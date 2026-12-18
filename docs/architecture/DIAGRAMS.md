@@ -18,8 +18,8 @@ flowchart LR
     subgraph PY["Python Process Contour (<= 1.5 GB RSS, Python >= 3.12)"]
         UI["UI Contour: cli/ (Typer + Rich --json)"]
         AG["Agent Contour M1.2: agent/ (AgentExecutor, ZERO delete tools)"]
-        CORE["Core API Contour: core/ (PhotoLibraryCore + Pydantic v2 DTOs)"]
-        GRD["Guardrails Contour: guardrails/ (Sandbox, flock, StalenessGuard, PolicyError)"]
+        CORE["Core API Contour: core.py (PhotoLibraryCore + contracts.py DTOs)"]
+        GRD["Guardrails & Errors Contour: guardrails/ + errors.py (Sandbox, flock, StalenessGuard, PolicyError..VolumeIOError)"]
         ENG["Pipeline Contour: pipeline/ (Stages 1-7b Planner, Stage 8 Tx, CrashReconcile)"]
         TLS["Tools Facade Contour: tools/ (Adapters & Ports Only)"]
     end
@@ -137,9 +137,10 @@ flowchart TD
         AGENT["AgentExecutor (ReAct Tool Loop, ZERO delete tools)"]
     end
 
-    subgraph L3["Layer 3: Core Facade & Guardrails (ADR-003)"]
-        CORE["PhotoLibraryCore (Pydantic v2 DTOs: DryRunPlan, IndexStats, ExecutionResult)"]
-        GUARD["GuardrailsPolicy (PathSandbox, flock, StalenessGuard 24h, PolicyError Clamps)"]
+    subgraph L3["Layer 3: Core Facade, Guardrails & Shared Errors (ADR-003)"]
+        CORE["PhotoLibraryCore (core.py facade + contracts.py DTOs)"]
+        GUARD["GuardrailsPolicy (PathSandbox, flock, StalenessGuard 24h)"]
+        ERR["Shared Errors Leaf (errors.py: PolicyError, LockBusyError, PlanStaleError, ConflictAbortError, ExternalToolError, VolumeIOError)"]
     end
 
     subgraph L4["Layer 4: Deterministic & AI Pipeline"]
@@ -159,10 +160,13 @@ flowchart TD
     end
 
     CLI --> CORE
+    CLI --> ERR
     WEB --> CORE
     CLI --> AGENT
     AGENT --> CORE
+    AGENT --> ERR
     CORE --> GUARD
+    CORE --> ERR
     CORE --> PIPE
     CORE --> TX
     CORE --> RECON
@@ -196,9 +200,11 @@ flowchart TD
 ```mermaid
 classDiagram
     class TyperCLI {
-        +index(backfill_phash)
+        +reconcile()
+        +index() "[M1.2: --backfill-phash]"
         +ingest(tz, yes, json)
         +apply(plan_token)
+        +needs_date_list(filter)
         +needs_date_resolve(filter, action)
         +prefs_set_M12(key, value)
     }
@@ -216,8 +222,9 @@ classDiagram
         -reconciler: CrashReconcileService
         -tx_manager: StagingTxManager
         -db: LibraryDB
-        +reconcile() ReconcileReport
-        +index_archive(backfill) IndexStats
+        +reconcile(on_progress) ReconcileReport
+        +index_archive(on_progress) IndexStats
+        +index_archive_backfill_M12(backfill_phash, on_progress) IndexStats
         +plan_inbox_ingest(tz) DryRunPlan
         +list_needs_date(filter) NeedsDateBatch
         +plan_needs_date_resolution(sel, res) DryRunPlan

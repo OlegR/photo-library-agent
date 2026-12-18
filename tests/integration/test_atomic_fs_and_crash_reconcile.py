@@ -21,10 +21,17 @@ from photo_library_agent.contracts import (
 )
 from photo_library_agent.db import LibraryDB
 from photo_library_agent.db.store import utc_now_iso
-from photo_library_agent.errors import ConflictAbortError
-from photo_library_agent.pipeline.crash_reconcile import CrashReconcileService
+from photo_library_agent.errors import ConflictAbortError, VolumeIOError
+from photo_library_agent.pipeline.crash_reconcile import (
+    CrashReconcileService,
+    unlink_orphan_target_if_owned,
+)
 from photo_library_agent.pipeline.stage8_execute import StagingTxManager
-from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
+from photo_library_agent.tools.exiftool_adapter import (
+    ExifToolBatchAdapter,
+    ExifToolCorruptedFileError,
+    ExifToolUnsupportedTagError,
+)
 from photo_library_agent.tools.fs_tx import AtomicFS, ReadOnlyArchiveFS
 from tests.fixtures.synthetic import (
     make_workspace_config,
@@ -36,11 +43,28 @@ from tests.fixtures.synthetic import (
 pytestmark = pytest.mark.integration
 
 
-def test_readonly_archive_fs_handles_ukrainian_nfd_nfc(tmp_path: Path) -> None:
+def _scope_for(*paths: Path, root_kind: str = "inbox") -> list[ScopedFileSnapshot]:
+    snaps: list[ScopedFileSnapshot] = []
+    for p in paths:
+        st = p.lstat()
+        snaps.append(
+            ScopedFileSnapshot(
+                path=str(p),
+                normalized_key=normalize_nfc_casefold(str(p)),
+                size=st.st_size,
+                mtime_ns=st.st_mtime_ns,
+                scope_root="needs_date" if root_kind == "needs_date" else "inbox",
+            )
+        )
+    return snaps
+
+
+def test_readonly_archive_fs_handles_ukrainian_nfd_nfc_and_skips_symlinks(tmp_path: Path) -> None:
     cfg = make_workspace_config(tmp_path)
     nfd_folder = unicodedata.normalize("NFD", "12 Грудень")
     photo = write_synthetic_jpeg(cfg.archive_root / "2026" / nfd_folder / "2026-12-01.jpg")
     (cfg.archive_root / ".DS_Store").write_bytes(b"junk")
+    (cfg.archive_root / "broken_symlink.jpg").symlink_to(tmp_path / "missing_target.jpg")
 
     ro_fs = ReadOnlyArchiveFS(cfg.archive_root)
     items = list(ro_fs.walk_archive())
@@ -81,12 +105,43 @@ def test_atomic_fs_exdev_partial_and_dec037_no_overwrite(
     assert dst.read_bytes() == b"original-media-bytes"
 
 
+def test_unlink_orphan_refuses_unowned_external_file_with_identical_sha256(tmp_path: Path) -> None:
+    src = tmp_path / "src.jpg"
+    external_existing = tmp_path / "archive_existing.jpg"
+    payload = b"exact-same-bytes-different-inode"
+    src.write_bytes(payload)
+    external_existing.write_bytes(payload)
+    sha = AtomicFS.sha256_file(src)
+
+    # Same volume, different inode -> MUST refuse to unlink pre-existing file
+    assert not unlink_orphan_target_if_owned(external_existing, src, sha)
+    assert external_existing.exists()
+
+    # Cross-volume EXDEV simulation via .__agent_<32hex>.partial witness -> unlinks safely
+    witness_dst = tmp_path / "exdev_placed.jpg"
+    partial_witness = tmp_path / f".__agent_{'a' * 32}.partial"
+    partial_witness.write_bytes(payload)
+    os.link(partial_witness, witness_dst)
+    assert unlink_orphan_target_if_owned(witness_dst, tmp_path / "missing_other_vol.jpg", sha)
+    assert not witness_dst.exists()
+
+
 def test_crash_reconcile_steps_0_to_3_and_arch014(tmp_path: Path) -> None:
     cfg = make_workspace_config(tmp_path)
     with LibraryDB(cfg.db_path) as db:
         now = utc_now_iso()
 
-        # Step 0: PLANNED row pruned, NEEDS_DATE row preserved
+        # Step 0: PLANNED row pruned, lingering EXECUTING plan -> ABORTED, NEEDS_DATE preserved
+        stale_plan = DryRunPlan(
+            plan_token="exec-plan-1",
+            created_at=datetime.now(UTC),
+            expires_at=datetime.now(UTC) + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+        )
+        db.save_dry_run_plan(stale_plan)
+        db.transition_plan_status("exec-plan-1", "PENDING", "EXECUTING")
+
         db.upsert_staging_journal(
             StagingJournalRecord(
                 item_id="planned-1",
@@ -152,6 +207,32 @@ def test_crash_reconcile_steps_0_to_3_and_arch014(tmp_path: Path) -> None:
             )
         )
 
+        # Step 1b with month_approx updates folder_cursors monotonically on completion
+        src_approx = write_synthetic_jpeg(cfg.inbox_dir / "scan_01.jpg")
+        staged_approx = cfg.tmp_staging_dir / "staged-approx.jpg"
+        AtomicFS.copy_to_staged(src_approx, staged_approx)
+        target_approx = cfg.archive_root / "2009" / "07 Липень" / "2009-07 (0021).jpg"
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id="staged-approx",
+                item_type="MEDIA",
+                source_path=str(src_approx),
+                current_path=str(src_approx),
+                staged_tmp_path=str(staged_approx),
+                target_path=str(target_approx),
+                original_sha256=AtomicFS.sha256_file(src_approx),
+                post_edit_sha256=AtomicFS.sha256_file(staged_approx),
+                date_precision="month_approx",
+                date_source="manual_approx",
+                resolved_timestamp="2009-07-01T09:00:10+03:00",
+                counter_seq=21,
+                execution_state="STAGED_METADATA_WRITTEN",
+                planned_action="ARCHIVE",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
         # Step 2: PRE_HASH_SAVED for NEEDS_DATE item -> rollback via rollback_snapshot
         nd_reentry = write_synthetic_jpeg(cfg.needs_date_dir / "reentry.jpg")
         snap = RollbackSnapshot(
@@ -177,41 +258,61 @@ def test_crash_reconcile_steps_0_to_3_and_arch014(tmp_path: Path) -> None:
             )
         )
 
+        # Step 2: STANDALONE_XMP with prior_execution_state=None -> deletes row on rollback
+        standalone_xmp = write_synthetic_xmp(cfg.inbox_dir / "orphan.xmp")
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id="pre-xmp-1",
+                item_type="STANDALONE_XMP",
+                source_path=str(standalone_xmp),
+                current_path=str(standalone_xmp),
+                target_path=str(cfg.review_bucket_dir("unsupported") / "orphan.xmp"),
+                original_sha256=AtomicFS.sha256_file(standalone_xmp),
+                execution_state="PRE_HASH_SAVED",
+                planned_action="QUARANTINE",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
         # Step 3: Orphan temp vs user download.partial (DEC-044)
         cfg.tmp_staging_dir.mkdir(parents=True, exist_ok=True)
         orphan_tmp = cfg.tmp_staging_dir / "orphan.jpg"
         orphan_tmp.write_bytes(b"stale")
-        agent_partial = cfg.archive_root / ".__agent_1234abcd.partial"
+        agent_partial = cfg.archive_root / f".__agent_{'b' * 32}.partial"
         agent_partial.write_bytes(b"temp")
         user_partial = cfg.inbox_dir / "download.partial"
         user_partial.write_bytes(b"keep-user-file")
 
         report = CrashReconcileService(cfg, db).reconcile_all()
         assert report.pruned_planned_count == 1
-        assert report.reconciled_staged_count == 1
-        assert report.rolled_back_count == 1
+        assert report.aborted_executing_plans == 1
+        assert report.reconciled_staged_count == 2
+        assert report.rolled_back_count == 2
         assert report.cleaned_tmp_count == 1
         assert report.cleaned_partial_count == 1
 
-        # Verify Step 1b outcome + ARCH-014 (XMP went to _review/unsupported -> xmp_sha256 is NULL)
-        assert target_media.exists()
-        assert target_xmp.exists()
-        assert not src_media.exists()
-        assert not src_xmp.exists()
+        stale_rec = db.get_dry_run_plan("exec-plan-1")
+        assert stale_rec is not None and stale_rec.status == "ABORTED"
+
+        assert target_media.exists() and target_xmp.exists()
+        assert not src_media.exists() and not src_xmp.exists()
         arc_row = db.get_archive_item_by_path(
             "2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).jpg"
         )
-        assert arc_row is not None
-        assert arc_row.xmp_sha256 is None
+        assert arc_row is not None and arc_row.xmp_sha256 is None
 
-        # Verify Step 2 rollback preserved NEEDS_DATE item cleanly
+        assert target_approx.exists()
+        cursor = db.get_folder_cursor("2009-07")
+        assert cursor is not None and cursor.max_counter_seq == 21
+        assert cursor.anchor_date == "2009-07-01" and cursor.anchor_time == "09:00:10"
+
         nd_row = db.get_staging_journal("pre-nd-1")
         assert nd_row is not None and nd_row.execution_state == "NEEDS_DATE"
         assert db.get_staging_journal("nd-keep") is not None
+        assert db.get_staging_journal("pre-xmp-1") is None
 
-        # Verify Step 3 kept user download.partial
-        assert not orphan_tmp.exists()
-        assert not agent_partial.exists()
+        assert not orphan_tmp.exists() and not agent_partial.exists()
         assert user_partial.exists()
 
 
@@ -223,7 +324,6 @@ def test_crash_reconcile_aud002_orphan_unlink_and_conflict(tmp_path: Path) -> No
     xmp_target = cfg.archive_root / "2026" / "orig.jpg.xmp"
     AtomicFS.ensure_parent_dir(target)
     AtomicFS.link_no_overwrite(src, target)
-    # External mismatched file at xmp_target (simulating DEC-037 mismatch crash)
     xmp_target.write_text("<x:xmpmeta>external</x:xmpmeta>", encoding="utf-8")
 
     with LibraryDB(cfg.db_path) as db:
@@ -248,9 +348,38 @@ def test_crash_reconcile_aud002_orphan_unlink_and_conflict(tmp_path: Path) -> No
         )
         report = CrashReconcileService(cfg, db).reconcile_all()
         assert report.rolled_back_count == 1
-        assert not target.exists()  # Orphan removed from ARCHIVE_ROOT!
-        assert xmp_target.exists()  # Pre-existing external file preserved!
+        assert not target.exists()
+        assert xmp_target.exists()
         assert src.exists() and xmp_src.exists()
+
+        # Step 1a: STAGED_METADATA_WRITTEN mismatch cleans staged tmp and restores NEEDS_DATE
+        nd_src = write_synthetic_jpeg(cfg.needs_date_dir / "staged_nd.jpg")
+        staged_tmp = cfg.tmp_staging_dir / "staged-nd.jpg"
+        AtomicFS.copy_to_staged(nd_src, staged_tmp)
+        snap = RollbackSnapshot(current_path=str(nd_src))
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id="aud002-staged-nd",
+                item_type="MEDIA",
+                source_path=str(cfg.inbox_dir / "staged_nd.jpg"),
+                current_path=str(nd_src),
+                staged_tmp_path=str(staged_tmp),
+                target_path=str(xmp_target),  # points to mismatched external file
+                original_sha256=AtomicFS.sha256_file(nd_src),
+                post_edit_sha256=AtomicFS.sha256_file(staged_tmp),
+                prior_execution_state="NEEDS_DATE",
+                rollback_snapshot=snap.model_dump_json(),
+                execution_state="STAGED_METADATA_WRITTEN",
+                planned_action="ARCHIVE",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        report2 = CrashReconcileService(cfg, db).reconcile_all()
+        assert report2.rolled_back_count == 1
+        assert not staged_tmp.exists()
+        restored = db.get_staging_journal("aud002-staged-nd")
+        assert restored is not None and restored.execution_state == "NEEDS_DATE"
 
         # Compromised source triggers ConflictAbortError
         db.upsert_staging_journal(
@@ -271,11 +400,11 @@ def test_crash_reconcile_aud002_orphan_unlink_and_conflict(tmp_path: Path) -> No
             CrashReconcileService(cfg, db).reconcile_all()
 
 
-def test_stage8_dec030_png_xmp_fallback_and_dec037_abort(tmp_path: Path) -> None:
+def test_stage8_dec030_png_xmp_fallback_and_cleanup(tmp_path: Path) -> None:
     cfg = make_workspace_config(tmp_path)
-    png_file = write_synthetic_png(cfg.inbox_dir / "edge.png")
-    xmp_in = write_synthetic_xmp(cfg.inbox_dir / "edge.png.xmp", date_created="2020-01-01T00:00:00")
-    # Inject Rating tag to verify DEC-030 preserves existing incoming XMP tags
+    sub = cfg.inbox_dir / "nested_album"
+    png_file = write_synthetic_png(sub / "edge.png")
+    xmp_in = write_synthetic_xmp(sub / "edge.png.xmp", date_created="2020-01-01T00:00:00")
     xmp_in.write_text(
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<x:xmpmeta xmlns:x="adobe:ns:meta/">\n'
@@ -289,6 +418,8 @@ def test_stage8_dec030_png_xmp_fallback_and_dec037_abort(tmp_path: Path) -> None
         "</x:xmpmeta>\n",
         encoding="utf-8",
     )
+    junk_apple = sub / "._edge.png"
+    junk_apple.write_bytes(b"appledouble")
 
     dst_png = cfg.archive_root / "2026" / "12 Грудень" / "2026-12-01" / "2026-12-01 (19-02-11).png"
     dst_xmp_discarded = cfg.review_bucket_dir("unsupported") / "edge.png.xmp"
@@ -297,28 +428,15 @@ def test_stage8_dec030_png_xmp_fallback_and_dec037_abort(tmp_path: Path) -> None
     now = datetime.now(UTC)
 
     with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
-        st = png_file.stat()
-        xst = xmp_in.stat()
+        from photo_library_agent.contracts import CleanupAction
+
         plan = DryRunPlan(
             plan_token=str(uuid.uuid4()),
             created_at=now,
             expires_at=now + timedelta(hours=24),
             index_version=0,
             mode="INBOX",
-            source_scope=[
-                ScopedFileSnapshot(
-                    path=str(png_file),
-                    normalized_key=normalize_nfc_casefold(str(png_file)),
-                    size=st.st_size,
-                    mtime_ns=st.st_mtime_ns,
-                ),
-                ScopedFileSnapshot(
-                    path=str(xmp_in),
-                    normalized_key=normalize_nfc_casefold(str(xmp_in)),
-                    size=xst.st_size,
-                    mtime_ns=xst.st_mtime_ns,
-                ),
-            ],
+            source_scope=_scope_for(png_file, xmp_in),
             archive_actions=[
                 PlannedAction(
                     item_id=str(uuid.uuid4()),
@@ -331,19 +449,17 @@ def test_stage8_dec030_png_xmp_fallback_and_dec037_abort(tmp_path: Path) -> None
                     planned_action="ARCHIVE",
                     original_sha256=orig_png_sha,
                     original_xmp_sha256=orig_xmp_sha,
-                    file_size=st.st_size,
+                    file_size=png_file.stat().st_size,
                     date_precision="exact",
                     date_source="sidecar_xmp",
                     resolved_timestamp="2026-12-01T19:02:11+02:00",
                     requires_staged_write=True,
                 )
             ],
+            cleanup_actions=[CleanupAction(path=str(junk_apple))],
         )
         db.save_dry_run_plan(plan)
         db.transition_plan_status(plan.plan_token, "PENDING", "EXECUTING")
-
-        # Simulate ExifToolUnsupportedTagError on .png internal write
-        from photo_library_agent.tools.exiftool_adapter import ExifToolUnsupportedTagError
 
         real_write = et.write_tags_staged
 
@@ -358,14 +474,236 @@ def test_stage8_dec030_png_xmp_fallback_and_dec037_abort(tmp_path: Path) -> None
         res = StagingTxManager(cfg, db, et).execute(plan)
         assert res.status == "SUCCEEDED"
         assert res.archived_count == 1
-        assert dst_png.exists()
-        assert AtomicFS.sha256_file(dst_png) == orig_png_sha  # Media untouched!
+        assert res.unlinked_junk_count == 1
+        assert not sub.exists()  # Empty subdir pruned post-execution
+        assert dst_png.exists() and AtomicFS.sha256_file(dst_png) == orig_png_sha
         archived_xmp = dst_png.with_name(f"{dst_png.name}.xmp")
-        assert archived_xmp.exists()
-        assert not dst_xmp_discarded.exists()
-        xmp_tags = et.read_tags(archived_xmp)
-        assert xmp_tags["XMP-xmp:Rating"] == 5
+        assert archived_xmp.exists() and not dst_xmp_discarded.exists()
+        assert et.read_tags(archived_xmp)["XMP-xmp:Rating"] == 5
         arc_row = db.get_archive_item_by_path(
             "2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).png"
         )
         assert arc_row is not None and arc_row.xmp_sha256 == AtomicFS.sha256_file(archived_xmp)
+
+
+def test_stage8_aud003_same_plan_collision_and_raw_corrupt_xmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = make_workspace_config(tmp_path)
+    # Archive action collides on filename with later review_action in _review/corrupted/
+    arc_bad = write_synthetic_jpeg(cfg.inbox_dir / "sub1" / "shared.jpg")
+    rev_corr = cfg.inbox_dir / "sub2" / "shared.jpg"
+    rev_corr.parent.mkdir(parents=True)
+    rev_corr.write_bytes(b"0-byte-ish-bad")
+    sha_arc_bad = AtomicFS.sha256_file(arc_bad)
+    now = datetime.now(UTC)
+
+    with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
+        plan = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now,
+            expires_at=now + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+            source_scope=_scope_for(arc_bad, rev_corr),
+            archive_actions=[
+                PlannedAction(
+                    item_id=str(uuid.uuid4()),
+                    item_type="MEDIA",
+                    source_path=str(arc_bad),
+                    current_path=str(arc_bad),
+                    target_path=str(cfg.archive_root / "2026" / "shared.jpg"),
+                    planned_action="ARCHIVE",
+                    original_sha256=sha_arc_bad,
+                    file_size=arc_bad.stat().st_size,
+                    date_precision="exact",
+                    date_source="filename_parsed",
+                    resolved_timestamp="2026-12-01T19:02:11+02:00",
+                    requires_staged_write=True,
+                )
+            ],
+            review_actions=[
+                PlannedAction(
+                    item_id=str(uuid.uuid4()),
+                    item_type="MEDIA",
+                    source_path=str(rev_corr),
+                    current_path=str(rev_corr),
+                    target_path=str(cfg.review_bucket_dir("corrupted") / "shared.jpg"),
+                    planned_action="QUARANTINE",
+                    review_bucket="corrupted",
+                    original_sha256=AtomicFS.sha256_file(rev_corr),
+                    file_size=rev_corr.stat().st_size,
+                )
+            ],
+        )
+        db.save_dry_run_plan(plan)
+        db.transition_plan_status(plan.plan_token, "PENDING", "EXECUTING")
+
+        def fail_corrupt(*args: object, **kwargs: object) -> None:
+            raise ExifToolCorruptedFileError("Corrupted JPEG")
+
+        monkeypatch.setattr(et, "write_tags_staged", fail_corrupt)
+        res = StagingTxManager(cfg, db, et).execute(plan)
+        assert res.status == "PARTIAL_ERROR_ISOLATED"
+        assert res.error_isolated_count == 1
+        assert res.quarantined_count == 2
+        assert (cfg.review_bucket_dir("corrupted") / "shared.jpg").exists()
+        disambiguated = cfg.review_bucket_dir("corrupted") / f"shared__{sha_arc_bad[:6]}.jpg"
+        assert disambiguated.exists()
+        assert AtomicFS.sha256_file(disambiguated) == sha_arc_bad
+
+    # Also verify non-mutated RAW Staged Write isolates corrupt .xmp without crashing Stage 8
+    raw_file = cfg.inbox_dir / "shot.nef"
+    raw_file.write_bytes(b"II*\x00\x08\x00\x00\x00")
+    bad_xmp = cfg.inbox_dir / "shot.nef.xmp"
+    bad_xmp.write_text("<x:xmpmeta><broken>", encoding="utf-8")
+    with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
+        plan2 = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now,
+            expires_at=now + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+            source_scope=_scope_for(raw_file, bad_xmp),
+            archive_actions=[
+                PlannedAction(
+                    item_id=str(uuid.uuid4()),
+                    item_type="MEDIA",
+                    source_path=str(raw_file),
+                    current_path=str(raw_file),
+                    target_path=str(cfg.archive_root / "2026" / "shot.nef"),
+                    xmp_source_path=str(bad_xmp),
+                    xmp_target_path=str(cfg.archive_root / "2026" / "shot.nef.xmp"),
+                    planned_action="ARCHIVE",
+                    original_sha256=AtomicFS.sha256_file(raw_file),
+                    original_xmp_sha256=AtomicFS.sha256_file(bad_xmp),
+                    file_size=raw_file.stat().st_size,
+                    date_precision="exact",
+                    date_source="filename_parsed",
+                    resolved_timestamp="2026-12-01T19:02:11+02:00",
+                    requires_staged_write=True,
+                )
+            ],
+        )
+        db.save_dry_run_plan(plan2)
+        db.transition_plan_status(plan2.plan_token, "PENDING", "EXECUTING")
+        res2 = StagingTxManager(cfg, db, et).execute(plan2)
+        assert res2.status == "PARTIAL_ERROR_ISOLATED"
+        assert res2.error_isolated_count == 1
+        assert (cfg.review_bucket_dir("corrupted") / "shot.nef").exists()
+
+
+def test_stage8_dec037_xmp_abort_cleans_orphan_and_preserves_needs_date_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = make_workspace_config(tmp_path)
+    nd_media = write_synthetic_jpeg(cfg.needs_date_dir / "nd_item.jpg")
+    nd_xmp = write_synthetic_xmp(cfg.needs_date_dir / "nd_item.jpg.xmp")
+    target_media = cfg.archive_root / "2026" / "nd_item.jpg"
+    target_xmp = cfg.archive_root / "2026" / "nd_item.jpg.xmp"
+    item_id = str(uuid.uuid4())
+    now_dt = datetime.now(UTC)
+    now_iso = utc_now_iso()
+
+    with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id=item_id,
+                item_type="MEDIA",
+                source_path=str(cfg.inbox_dir / "nd_item.jpg"),
+                current_path=str(nd_media),
+                xmp_source_path=str(nd_xmp),
+                original_sha256=AtomicFS.sha256_file(nd_media),
+                original_xmp_sha256=AtomicFS.sha256_file(nd_xmp),
+                execution_state="NEEDS_DATE",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        plan = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now_dt,
+            expires_at=now_dt + timedelta(hours=24),
+            index_version=0,
+            mode="NEEDS_DATE_REENTRY",
+            source_scope=_scope_for(nd_media, nd_xmp, root_kind="needs_date"),
+            archive_actions=[
+                PlannedAction(
+                    item_id=item_id,
+                    item_type="MEDIA",
+                    source_path=str(cfg.inbox_dir / "nd_item.jpg"),
+                    current_path=str(nd_media),
+                    target_path=str(target_media),
+                    xmp_source_path=str(nd_xmp),
+                    xmp_target_path=str(target_xmp),
+                    planned_action="ARCHIVE",
+                    original_sha256=AtomicFS.sha256_file(nd_media),
+                    original_xmp_sha256=AtomicFS.sha256_file(nd_xmp),
+                    file_size=nd_media.stat().st_size,
+                    date_precision="exact",
+                    date_source="manual_exact",
+                    resolved_timestamp="2026-12-01T19:02:11+02:00",
+                    requires_staged_write=False,
+                )
+            ],
+        )
+        db.save_dry_run_plan(plan)
+        db.transition_plan_status(plan.plan_token, "PENDING", "EXECUTING")
+
+        # Simulate race: target_xmp appears AFTER target_media placed
+        real_link = AtomicFS.link_no_overwrite
+
+        def race_xmp_link(src: Path, dst: Path, *, keep_exdev_partial: bool = False) -> Path | None:
+            if dst == target_xmp:
+                raise FileExistsError(f"Race collision on {dst}")
+            return real_link(src, dst, keep_exdev_partial=keep_exdev_partial)
+
+        monkeypatch.setattr(AtomicFS, "link_no_overwrite", staticmethod(race_xmp_link))
+        with pytest.raises(ConflictAbortError):
+            StagingTxManager(cfg, db, et).execute(plan)
+
+        # Orphan target_media was unlinked, plan marked ABORTED, sources intact
+        assert not target_media.exists()
+        assert nd_media.exists() and nd_xmp.exists()
+        plan_rec = db.get_dry_run_plan(plan.plan_token)
+        assert plan_rec is not None and plan_rec.status == "ABORTED"
+
+        # Subsequent Crash-Reconcile cleanly restores NEEDS_DATE row from rollback_snapshot
+        monkeypatch.undo()
+        rec_report = CrashReconcileService(cfg, db).reconcile_all()
+        assert rec_report.rolled_back_count == 1
+        restored = db.get_staging_journal(item_id)
+        assert restored is not None and restored.execution_state == "NEEDS_DATE"
+
+    # Also verify VolumeIOError marks plan ABORTED cleanly
+    with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
+        plan_io = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now_dt,
+            expires_at=now_dt + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+            source_scope=[],
+            archive_actions=[
+                PlannedAction(
+                    item_id="missing-reentry-item",
+                    item_type="MEDIA",
+                    source_path=str(cfg.inbox_dir / "x.jpg"),
+                    current_path=str(nd_media),
+                    target_path=str(target_media),
+                    planned_action="ARCHIVE",
+                    original_sha256="a" * 64,
+                )
+            ],
+        )
+        db.save_dry_run_plan(plan_io)
+        db.transition_plan_status(plan_io.plan_token, "PENDING", "EXECUTING")
+
+        def raise_enospc(*args: object, **kwargs: object) -> None:
+            raise VolumeIOError("ENOSPC")
+
+        monkeypatch.setattr(AtomicFS, "link_no_overwrite", staticmethod(raise_enospc))
+        with pytest.raises(VolumeIOError):
+            StagingTxManager(cfg, db, et).execute(plan_io)
+        rec_io = db.get_dry_run_plan(plan_io.plan_token)
+        assert rec_io is not None and rec_io.status == "ABORTED"

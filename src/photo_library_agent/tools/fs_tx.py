@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import stat
 import unicodedata
 import uuid
 from collections.abc import Iterator
@@ -34,6 +35,23 @@ def _translate_os_error(exc: OSError, context: str) -> OSError:
     return exc
 
 
+def _open_regular_readonly(path: Path) -> BinaryIO:
+    """Open path strictly read-only without following symlinks, verifying S_ISREG."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _translate_os_error(exc, f"Opening {path} failed") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PolicyError(f"Non-regular file rejected: {path}")
+        return os.fdopen(fd, "rb")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 class ReadOnlyArchiveFS:
     """Capability proxy exposing strictly read-only operations on <ARCHIVE_ROOT>."""
 
@@ -52,10 +70,10 @@ class ReadOnlyArchiveFS:
         return candidate
 
     def walk_archive(self) -> Iterator[tuple[str, Path, os.stat_result]]:
-        """Yield (NFC relative POSIX path, absolute Path, stat_result) read-only."""
+        """Yield (NFC relative POSIX path, absolute Path, lstat_result) read-only."""
         if not self._root.exists():
             return
-        for dirpath, dirnames, filenames in os.walk(self._root):
+        for dirpath, dirnames, filenames in os.walk(self._root, followlinks=False):
             dirnames.sort()
             filenames.sort()
             dir_p = Path(dirpath)
@@ -63,20 +81,26 @@ class ReadOnlyArchiveFS:
                 if is_os_junk(name):
                     continue
                 abs_p = dir_p / name
+                try:
+                    lst = abs_p.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                    continue
                 resolved = abs_p.resolve(strict=False)
                 if not resolved.is_relative_to(self._root):
                     continue
                 rel_posix = unicodedata.normalize("NFC", abs_p.relative_to(self._root).as_posix())
-                yield rel_posix, abs_p, abs_p.stat()
+                yield rel_posix, abs_p, lst
 
     def exists(self, rel_path: str) -> bool:
         return self._resolve_inside(rel_path).exists()
 
     def stat(self, rel_path: str) -> os.stat_result:
-        return self._resolve_inside(rel_path).stat()
+        return self._resolve_inside(rel_path).lstat()
 
     def open_rb(self, rel_path: str) -> BinaryIO:
-        return self._resolve_inside(rel_path).open("rb")
+        return _open_regular_readonly(self._resolve_inside(rel_path))
 
     def sha256_file(self, rel_path: str) -> str:
         target = self._resolve_inside(rel_path)
@@ -90,7 +114,7 @@ class AtomicFS:
     def sha256_file(path: Path) -> str:
         digest = hashlib.sha256()
         try:
-            with path.open("rb") as fh:
+            with _open_regular_readonly(path) as fh:
                 while chunk := fh.read(_HASH_CHUNK_BYTES):
                     digest.update(chunk)
         except OSError as exc:
@@ -100,30 +124,34 @@ class AtomicFS:
     @staticmethod
     def same_inode(path_a: Path, path_b: Path) -> bool:
         try:
-            st_a = path_a.stat()
-            st_b = path_b.stat()
+            st_a = path_a.lstat()
+            st_b = path_b.lstat()
         except OSError:
             return False
         return st_a.st_dev == st_b.st_dev and st_a.st_ino == st_b.st_ino
 
     @staticmethod
-    def ensure_parent_dir(dst: Path) -> None:
+    def ensure_dir(path: Path, mode: int = 0o755) -> None:
         try:
-            dst.parent.mkdir(parents=True, exist_ok=True)
+            path.mkdir(parents=True, exist_ok=True, mode=mode)
         except OSError as exc:
-            raise _translate_os_error(exc, f"Failed creating directory {dst.parent}") from exc
+            raise _translate_os_error(exc, f"Failed creating directory {path}") from exc
+
+    @classmethod
+    def ensure_parent_dir(cls, dst: Path, mode: int = 0o755) -> None:
+        cls.ensure_dir(dst.parent, mode=mode)
 
     @classmethod
     def _stream_copy_partial(cls, src: Path, dst_dir: Path) -> tuple[Path, str]:
         partial = dst_dir / f".__agent_{uuid.uuid4().hex}.partial"
         digest = hashlib.sha256()
         try:
-            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except OSError as exc:
             raise _translate_os_error(exc, f"Failed opening partial file {partial}") from exc
 
         try:
-            with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
+            with os.fdopen(fd, "wb") as out_fh, _open_regular_readonly(src) as in_fh:
                 while chunk := in_fh.read(_HASH_CHUNK_BYTES):
                     out_fh.write(chunk)
                     digest.update(chunk)
@@ -143,7 +171,7 @@ class AtomicFS:
     @classmethod
     def copy_to_staged(cls, src: Path, staged_dst: Path) -> str:
         """Atomically copy src into staged_dst via .__agent_<uuid>.partial + os.link."""
-        cls.ensure_parent_dir(staged_dst)
+        cls.ensure_parent_dir(staged_dst, mode=0o700)
         partial, digest_hex = cls._stream_copy_partial(src, staged_dst.parent)
         try:
             os.link(partial, staged_dst)
@@ -157,15 +185,28 @@ class AtomicFS:
         return digest_hex
 
     @classmethod
-    def link_no_overwrite(cls, src: Path, dst: Path) -> None:
-        """Non-overwriting link/copy from src to dst WITHOUT unlinking src (DEC-037)."""
+    def link_no_overwrite(
+        cls, src: Path, dst: Path, *, keep_exdev_partial: bool = False
+    ) -> Path | None:
+        """Non-overwriting link/copy from src to dst WITHOUT unlinking src (DEC-037).
+
+        Verifies src is a regular non-symlink file before linking. On EXDEV, optionally
+        retains the destination-volume .__agent_<uuid>.partial witness if keep_exdev_partial=True.
+        """
+        try:
+            src_lst = src.lstat()
+        except OSError as exc:
+            raise _translate_os_error(exc, f"Failed stating source {src}") from exc
+        if stat.S_ISLNK(src_lst.st_mode) or not stat.S_ISREG(src_lst.st_mode):
+            raise PolicyError(f"Refusing to link non-regular/symlink source: {src}")
+
         cls.ensure_parent_dir(dst)
         if dst.exists() or dst.is_symlink():
             raise FileExistsError(f"Destination already exists: {dst}")
 
         try:
             os.link(src, dst)
-            return
+            return None
         except FileExistsError:
             raise
         except OSError as exc:
@@ -181,7 +222,10 @@ class AtomicFS:
         except OSError as exc:
             cls.unlink_if_exists(partial)
             raise _translate_os_error(exc, f"Cross-volume link failed {partial} -> {dst}") from exc
+        if keep_exdev_partial:
+            return partial
         cls.unlink_if_exists(partial)
+        return None
 
     @classmethod
     def move_no_overwrite(cls, src: Path, dst: Path) -> str:
@@ -206,13 +250,14 @@ class AtomicFS:
 
     @staticmethod
     def cleanup_empty_dirs(root: Path) -> int:
-        """Remove empty subdirectories inside root (never root itself or non-empty dirs)."""
+        """Remove empty subdirectories inside root (never root itself or symlinks)."""
         if not root.exists():
             return 0
         removed = 0
-        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
+        root_resolved = root.resolve(strict=False)
+        for dirpath, _dirnames, _filenames in os.walk(root, topdown=False, followlinks=False):
             current = Path(dirpath)
-            if current.resolve(strict=False) == root.resolve(strict=False):
+            if current.is_symlink() or current.resolve(strict=False) == root_resolved:
                 continue
             try:
                 if not any(current.iterdir()):

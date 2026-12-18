@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Public-repository privacy, media, database, and secret guard.
 
-Checks tracked (or staged) Git files for:
-1. Forbidden personal artifacts (media files, sidecars, SQLite DB/WAL, .env, locks).
+Checks tracked/untracked (or staged index) Git files for:
+1. Forbidden personal artifacts (media files, sidecars, SQLite DB/WAL, .env, locks, symlinks).
 2. High-signal secrets/tokens/private keys, local user paths, emails, phones, LAN IPs, GPS.
 
 Exit code 0 = clean; non-zero = blocked leak risk.
@@ -49,7 +49,7 @@ BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
         ".rw2",
         ".pef",
         ".cr3",
-        # Sidecars & local DB / log / key files
+        # Sidecars, archives & local DB / log / key files
         ".xmp",
         ".aae",
         ".db",
@@ -68,6 +68,11 @@ BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
         ".p12",
         ".pfx",
         ".kdbx",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".dmg",
     }
 )
 
@@ -78,11 +83,19 @@ BLOCKED_PATH_PARTS: frozenset[str] = frozenset(
         ".tmp_staging",
         ".venv",
         "venv",
+        "env",
         ".ds_store",
+        ".appledouble",
         "thumbs.db",
         ".agent.lock",
+        "id_rsa",
+        "id_ed25519",
+        ".netrc",
+        "credentials.json",
     }
 )
+
+_IGNORE_MARKER_RE = re.compile(r"#\s*privacy-guard:\s*ignore\b")
 
 # Check secret & PII patterns per line unless line carries "# privacy-guard: ignore"
 CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -97,7 +110,8 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             r"|AKIA[0-9A-Z]{16}"
             r"|ASIA[0-9A-Z]{16}"
             r"|xox[baprs]-[0-9A-Za-z-]+"
-            r"|-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----"
+            r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            r"|-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
             r")"
         ),
     ),
@@ -135,7 +149,11 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "gps_coordinates",
-        re.compile(r"\b-?\d{1,2}\.\d{5,},\s*-?\d{1,3}\.\d{5,}\b"),
+        re.compile(r"(?<![\dA-Za-z_])-?\d{1,2}\.\d{5,},\s*-?\d{1,3}\.\d{5,}(?!\d)"),
+    ),
+    (
+        "embedded_base64_image",
+        re.compile(r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}"),
     ),
 ]
 
@@ -149,6 +167,30 @@ def list_target_files(staged_only: bool) -> list[str]:
         ["git", "ls-files", "--others", "--exclude-standard"], text=True
     ).splitlines()
     return sorted({f for f in (*tracked, *untracked) if f.strip()})
+
+
+def _staged_symlink_paths() -> set[str]:
+    out = subprocess.check_output(["git", "ls-files", "--stage"], text=True)
+    symlinks: set[str] = set()
+    for line in out.splitlines():
+        if line.startswith("120000 "):
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                symlinks.add(parts[1])
+    return symlinks
+
+
+def _read_target_bytes(rel_path: str, *, staged_only: bool, symlinks: set[str]) -> bytes | None:
+    if rel_path in symlinks:
+        raise ValueError("tracked symlink forbidden in public repository")
+    if staged_only:
+        return subprocess.check_output(["git", "cat-file", "-p", f":{rel_path}"])
+    fp = pathlib.Path(rel_path)
+    if fp.is_symlink():
+        raise ValueError("symlink forbidden in public repository")
+    if not fp.is_file():
+        return None
+    return fp.read_bytes()
 
 
 def check_path(rel_path: str) -> str | None:
@@ -177,6 +219,7 @@ def main() -> int:
 
     findings: list[str] = []
     files = list_target_files(staged_only=args.staged)
+    symlinks = _staged_symlink_paths()
 
     for rel in files:
         path_err = check_path(rel)
@@ -184,17 +227,21 @@ def main() -> int:
             findings.append(f"[PATH] {rel}: {path_err}")
             continue
 
-        fp = pathlib.Path(rel)
-        if not fp.is_file():
+        try:
+            raw = _read_target_bytes(rel, staged_only=args.staged, symlinks=symlinks)
+        except ValueError as exc:
+            findings.append(f"[SYMLINK] {rel}: {exc}")
             continue
-        raw = fp.read_bytes()
-        if b"\x00" in raw[:8192]:
+
+        if raw is None:
+            continue
+        if b"\x00" in raw:
             findings.append(f"[BINARY] {rel}: unexpected binary file tracked in repo")
             continue
 
         text = raw.decode("utf-8", errors="replace")
         for line_no, line in enumerate(text.splitlines(), 1):
-            if "privacy-guard: ignore" in line:
+            if _IGNORE_MARKER_RE.search(line):
                 continue
             for kind, pat in CONTENT_PATTERNS:
                 m = pat.search(line)

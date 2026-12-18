@@ -1,4 +1,4 @@
-"""Unit tests for GuardrailsPolicy (root non-overlap, flock, StalenessGuard)."""
+"""Unit tests for GuardrailsPolicy (root non-overlap, flock, StalenessGuard, sandbox)."""
 
 from __future__ import annotations
 
@@ -32,18 +32,27 @@ def test_roots_non_overlap_rejects_equal_nested_and_symlinks(tmp_path: Path) -> 
     stg.mkdir()
     dat.mkdir()
 
-    # Equal
+    # Equal / nested
     with pytest.raises(PolicyError):
         GuardrailsPolicy(RuntimeConfig(archive_root=arc, staging_root=arc, data_dir=dat))
-    # Staging inside archive
     with pytest.raises(PolicyError):
         GuardrailsPolicy(RuntimeConfig(archive_root=arc, staging_root=arc / "sub", data_dir=dat))
-    # Archive inside staging
     with pytest.raises(PolicyError):
         GuardrailsPolicy(RuntimeConfig(archive_root=stg / "sub", staging_root=stg, data_dir=dat))
-    # Data inside archive
     with pytest.raises(PolicyError):
         GuardrailsPolicy(RuntimeConfig(archive_root=arc, staging_root=stg, data_dir=arc / "db"))
+
+    # Data dir inside staging folders (including .tmp_staging) or equal staging_root
+    for forbidden in (
+        stg,
+        stg / "_inbox",
+        stg / "_needs_date",
+        stg / "_review",
+        stg / ".tmp_staging",
+    ):
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy(RuntimeConfig(archive_root=arc, staging_root=stg, data_dir=forbidden))
+
     # Symlink nesting (both logical and symlink target directions)
     link_to_arc = stg / "arc_link"
     link_to_arc.symlink_to(arc)
@@ -69,7 +78,6 @@ def test_flock_blocks_concurrent_acquisition(tmp_path: Path) -> None:
     with g1.acquire_flock(), pytest.raises(LockBusyError), g2.acquire_flock():
         pass
 
-    # Re-acquiring succeeds after exit
     with g2.acquire_flock():
         pass
 
@@ -80,6 +88,7 @@ def _make_plan(
     db: LibraryDB,
     inbox_file: Path,
     target_file: Path,
+    xmp_target_file: Path | None = None,
     ttl_delta: timedelta = timedelta(hours=24),
     mode: str = "INBOX",
     needs_date_files: list[Path] | None = None,
@@ -125,6 +134,7 @@ def _make_plan(
                     inbox_file if mode == "INBOX" else (needs_date_files or [inbox_file])[0]
                 ),
                 target_path=str(target_file),
+                xmp_target_path=str(xmp_target_file) if xmp_target_file else None,
                 planned_action="ARCHIVE",
                 original_sha256="a" * 64,
                 file_size=10,
@@ -160,7 +170,6 @@ def test_staleness_guard_ignores_ds_store_and_detects_drift_ttl_and_existing_dst
         locked = guard.verify_and_lock_plan(db, plan1.plan_token)
         assert locked.plan_token == plan1.plan_token
 
-        # Re-using consumed/executing token fails
         with pytest.raises(PlanStaleError):
             guard.verify_and_lock_plan(db, plan1.plan_token)
 
@@ -181,13 +190,25 @@ def test_staleness_guard_ignores_ds_store_and_detects_drift_ttl_and_existing_dst
         rec3 = db.get_dry_run_plan(plan3.plan_token)
         assert rec3 is not None and rec3.status == "ABORTED"
 
-        # 4. Existing target destination (DEC-037) aborts plan
+        # 4. Existing media OR xmp target destination (DEC-037) aborts plan
         dst2 = cfg.archive_root / "2026" / "exists.jpg"
         dst2.parent.mkdir(parents=True, exist_ok=True)
         dst2.write_bytes(b"occupied")
         plan4 = _make_plan(cfg=cfg, db=db, inbox_file=f1, target_file=dst2)
         with pytest.raises(PlanStaleError):
             guard.verify_and_lock_plan(db, plan4.plan_token)
+
+        xmp_occupied = cfg.archive_root / "2026" / "free.jpg.xmp"
+        xmp_occupied.write_text("occupied", encoding="utf-8")
+        plan4b = _make_plan(
+            cfg=cfg,
+            db=db,
+            inbox_file=f1,
+            target_file=cfg.archive_root / "2026" / "free.jpg",
+            xmp_target_file=xmp_occupied,
+        )
+        with pytest.raises(PlanStaleError):
+            guard.verify_and_lock_plan(db, plan4b.plan_token)
 
         # 5. Source file modification triggers source_scope drift
         plan5 = _make_plan(cfg=cfg, db=db, inbox_file=f1, target_file=dst1)
@@ -196,7 +217,7 @@ def test_staleness_guard_ignores_ds_store_and_detects_drift_ttl_and_existing_dst
             guard.verify_and_lock_plan(db, plan5.plan_token)
 
 
-def test_needs_date_reentry_ignores_unrelated_inbox_edits(tmp_path: Path) -> None:
+def test_needs_date_reentry_and_symlink_and_forged_plan_protection(tmp_path: Path) -> None:
     cfg = RuntimeConfig(
         archive_root=tmp_path / "archive",
         staging_root=tmp_path / "staging",
@@ -208,7 +229,16 @@ def test_needs_date_reentry_ignores_unrelated_inbox_edits(tmp_path: Path) -> Non
     nd_file.write_bytes(b"nd")
     dst = cfg.archive_root / "2026" / "pending.jpg"
 
+    # Symlink (even broken) inside _inbox/ must be ignored safely without crash
+    (cfg.inbox_dir / "broken_link.jpg").symlink_to(tmp_path / "nonexistent.jpg")
+
     guard = GuardrailsPolicy(cfg)
+    assert guard.scan_scope_snapshot("INBOX") == []
+
+    # Missing selected _needs_date path fails immediately
+    with pytest.raises(PolicyError):
+        guard.scan_scope_snapshot("NEEDS_DATE_REENTRY", [cfg.needs_date_dir / "missing.jpg"])
+
     with LibraryDB(cfg.db_path) as db:
         plan = _make_plan(
             cfg=cfg,
@@ -218,7 +248,19 @@ def test_needs_date_reentry_ignores_unrelated_inbox_edits(tmp_path: Path) -> Non
             mode="NEEDS_DATE_REENTRY",
             needs_date_files=[nd_file],
         )
-        # Adding/removing files in _inbox/ must NOT invalidate NEEDS_DATE_REENTRY plan (DEC-053)
+        # Adding files in _inbox/ must NOT invalidate NEEDS_DATE_REENTRY plan (DEC-053)
         (cfg.inbox_dir / "unrelated_new.jpg").write_bytes(b"new")
         locked = guard.verify_and_lock_plan(db, plan.plan_token)
         assert locked.plan_token == plan.plan_token
+
+        # Forged target escaping archive_root is rejected by _verify_plan_sandbox_paths
+        forged_plan = _make_plan(
+            cfg=cfg,
+            db=db,
+            inbox_file=nd_file,
+            target_file=tmp_path / "outside.jpg",
+            mode="NEEDS_DATE_REENTRY",
+            needs_date_files=[nd_file],
+        )
+        with pytest.raises(PolicyError, match="sandbox"):
+            guard.verify_and_lock_plan(db, forged_plan.plan_token)

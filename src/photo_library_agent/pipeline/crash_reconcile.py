@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
+import stat
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -16,10 +19,19 @@ from photo_library_agent.contracts import (
     StagingJournalRecord,
 )
 from photo_library_agent.db.store import LibraryDB, utc_now_iso
-from photo_library_agent.errors import ConflictAbortError
+from photo_library_agent.errors import ConflictAbortError, PolicyError
+from photo_library_agent.guardrails.policy import GuardrailsPolicy
 from photo_library_agent.pipeline.naming import is_within_dir
 from photo_library_agent.tools.fs_tx import AtomicFS
 from photo_library_agent.tools.magic_bytes import VIDEO_EXTS
+
+_AGENT_PARTIAL_RE = re.compile(r"^\.__agent_[0-9a-f]{32}\.partial$")
+_SAFE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def resolved_nfc_path(path: Path) -> Path:
+    """Return resolved Path normalized to Unicode NFC for safe destination/source equality."""
+    return Path(unicodedata.normalize("NFC", str(path.resolve(strict=False))))
 
 
 def unlink_orphan_target_if_owned(
@@ -27,16 +39,51 @@ def unlink_orphan_target_if_owned(
     source_for_target: Path,
     expected_hash: str,
 ) -> bool:
-    """Unlink orphan target_path placed by aborted tx without touching external files."""
-    if not target_path.is_file():
+    """Unlink orphan target_path ONLY with cryptographic hash + exact inode ownership proof.
+
+    Same-volume moves prove ownership via (st_dev, st_ino) == source_for_target; cross-volume
+    (EXDEV) moves prove ownership via an in-flight .__agent_<32hex>.partial witness sharing
+    (st_dev, st_ino) inside target_path.parent. Never unlinks unowned pre-existing files.
+    """
+    try:
+        tgt_lst = target_path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(tgt_lst.st_mode) or not stat.S_ISREG(tgt_lst.st_mode):
         return False
     if AtomicFS.sha256_file(target_path) != expected_hash:
         return False
-    if source_for_target.exists():
-        src_stat = source_for_target.stat()
-        tgt_stat = target_path.stat()
-        if src_stat.st_dev == tgt_stat.st_dev and src_stat.st_ino != tgt_stat.st_ino:
-            return False
+
+    owned = False
+    try:
+        src_lst = source_for_target.lstat()
+        if src_lst.st_dev == tgt_lst.st_dev and src_lst.st_ino == tgt_lst.st_ino:
+            owned = True
+    except OSError:
+        pass
+
+    if not owned and target_path.parent.exists():
+        try:
+            with os.scandir(target_path.parent) as entries:
+                for entry in entries:
+                    if not _AGENT_PARTIAL_RE.match(entry.name):
+                        continue
+                    try:
+                        p_lst = Path(entry.path).lstat()
+                    except OSError:
+                        continue
+                    if (
+                        stat.S_ISREG(p_lst.st_mode)
+                        and p_lst.st_dev == tgt_lst.st_dev
+                        and p_lst.st_ino == tgt_lst.st_ino
+                    ):
+                        owned = True
+                        break
+        except OSError:
+            pass
+
+    if not owned:
+        return False
     return AtomicFS.unlink_if_exists(target_path)
 
 
@@ -96,7 +143,7 @@ def commit_journal_completion(
             )
             ext = target_path.suffix.lower()
             media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
-            st = target_path.stat()
+            st = target_path.lstat()
             xmp_in_archive = xmp_target_path is not None and is_within_dir(
                 xmp_target_path, archive_root
             )
@@ -136,14 +183,13 @@ def commit_journal_completion(
                 and row.counter_seq is not None
                 and row.resolved_timestamp is not None
             ):
-                ts_date_part = row.resolved_timestamp[:10]
-                ts_time_part = (
-                    row.resolved_timestamp[11:19]
-                    if len(row.resolved_timestamp) >= 19
-                    else "09:00:00"
-                )
+                parsed_dt = datetime.fromisoformat(row.resolved_timestamp)
+                ts_date_part = parsed_dt.strftime("%Y-%m-%d")
+                ts_time_part = parsed_dt.strftime("%H:%M:%S")
                 folder_key = (
-                    ts_date_part[:7] if row.date_precision == "month_approx" else ts_date_part[:4]
+                    parsed_dt.strftime("%Y-%m")
+                    if row.date_precision == "month_approx"
+                    else parsed_dt.strftime("%Y")
                 )
                 db.upsert_folder_cursor_monotonic(
                     folder_key=folder_key,
@@ -230,21 +276,103 @@ class CrashReconcileService:
             conflicts=conflicts,
         )
 
+    def _validate_row_sandbox(self, row: StagingJournalRecord, conflicts: list[str]) -> None:
+        staging_root = self.config.resolved_staging_root
+        archive_root = self.config.resolved_archive_root
+        try:
+            if not _SAFE_ITEM_ID_RE.match(row.item_id):
+                raise PolicyError(f"Unsafe item_id in staging_journal: {row.item_id!r}")
+            GuardrailsPolicy.assert_within_sandbox(Path(row.current_path), staging_root)
+            if row.xmp_source_path is not None:
+                GuardrailsPolicy.assert_within_sandbox(Path(row.xmp_source_path), staging_root)
+            if row.staged_tmp_path is not None:
+                GuardrailsPolicy.assert_within_sandbox(
+                    Path(row.staged_tmp_path), self.config.tmp_staging_dir
+                )
+            if row.staged_xmp_tmp_path is not None:
+                GuardrailsPolicy.assert_within_sandbox(
+                    Path(row.staged_xmp_tmp_path), self.config.tmp_staging_dir
+                )
+            if row.target_path is not None:
+                tp = Path(row.target_path)
+                if not (
+                    tp.resolve(strict=False).is_relative_to(archive_root)
+                    or tp.resolve(strict=False).is_relative_to(staging_root)
+                ):
+                    raise PolicyError(f"Journal target_path escapes roots: {tp}")
+            if row.xmp_target_path is not None:
+                xtp = Path(row.xmp_target_path)
+                if not (
+                    xtp.resolve(strict=False).is_relative_to(archive_root)
+                    or xtp.resolve(strict=False).is_relative_to(staging_root)
+                ):
+                    raise PolicyError(f"Journal xmp_target_path escapes roots: {xtp}")
+        except PolicyError as exc:
+            conflicts.append(str(exc))
+            raise ConflictAbortError(str(exc)) from exc
+
     def _sources_intact(self, row: StagingJournalRecord) -> bool:
         current_path = Path(row.current_path)
-        if not current_path.is_file():
+        if current_path.is_symlink() or not current_path.is_file():
             return False
         if AtomicFS.sha256_file(current_path) != row.original_sha256:
             return False
         if row.xmp_source_path is not None:
             xmp_path = Path(row.xmp_source_path)
-            if not xmp_path.is_file() or row.original_xmp_sha256 is None:
+            if xmp_path.is_symlink() or not xmp_path.is_file() or row.original_xmp_sha256 is None:
                 return False
             if AtomicFS.sha256_file(xmp_path) != row.original_xmp_sha256:
                 return False
         return True
 
+    def _check_destinations(
+        self,
+        *,
+        target_path: Path,
+        xmp_target_path: Path | None,
+        expected_media_hash: str,
+        expected_xmp_hash: str | None,
+    ) -> tuple[bool, bool, bool, bool]:
+        target_exists = target_path.exists() or target_path.is_symlink()
+        target_ok = (
+            target_exists
+            and not target_path.is_symlink()
+            and target_path.is_file()
+            and AtomicFS.sha256_file(target_path) == expected_media_hash
+        )
+        xmp_exists = xmp_target_path is not None and (
+            xmp_target_path.exists() or xmp_target_path.is_symlink()
+        )
+        xmp_ok = (xmp_target_path is None) or (
+            xmp_exists
+            and not xmp_target_path.is_symlink()
+            and xmp_target_path.is_file()
+            and expected_xmp_hash is not None
+            and AtomicFS.sha256_file(xmp_target_path) == expected_xmp_hash
+        )
+        return target_exists, target_ok, xmp_exists, xmp_ok
+
+    def _unlink_sources_and_staged(
+        self,
+        *,
+        current_path: Path,
+        xmp_source_path: Path | None,
+        staged_tmp: Path | None,
+        staged_xmp_tmp: Path | None,
+        target_path: Path,
+        xmp_target_path: Path | None,
+    ) -> None:
+        tgt_res = resolved_nfc_path(target_path)
+        xmp_tgt_res = resolved_nfc_path(xmp_target_path) if xmp_target_path is not None else None
+        for p in (current_path, xmp_source_path, staged_tmp, staged_xmp_tmp):
+            if p is None:
+                continue
+            p_res = resolved_nfc_path(p)
+            if p_res != tgt_res and p_res != xmp_tgt_res:
+                AtomicFS.unlink_if_exists(p)
+
     def _reconcile_staged_row(self, row: StagingJournalRecord, conflicts: list[str]) -> str:
+        self._validate_row_sandbox(row, conflicts)
         if row.target_path is None:
             msg = f"STAGED_METADATA_WRITTEN row {row.item_id} missing target_path."
             conflicts.append(msg)
@@ -260,13 +388,11 @@ class CrashReconcileService:
         expected_media_hash = row.post_edit_sha256 or row.original_sha256
         expected_xmp_hash = row.post_edit_xmp_sha256 or row.original_xmp_sha256
 
-        target_exists = target_path.exists()
-        target_ok = target_exists and AtomicFS.sha256_file(target_path) == expected_media_hash
-        xmp_exists = xmp_target_path is not None and xmp_target_path.exists()
-        xmp_ok = (xmp_target_path is None) or (
-            xmp_exists
-            and expected_xmp_hash is not None
-            and AtomicFS.sha256_file(xmp_target_path) == expected_xmp_hash
+        target_exists, target_ok, xmp_exists, xmp_ok = self._check_destinations(
+            target_path=target_path,
+            xmp_target_path=xmp_target_path,
+            expected_media_hash=expected_media_hash,
+            expected_xmp_hash=expected_xmp_hash,
         )
 
         # 1a: Destination mismatch branch (AUD-002)
@@ -295,12 +421,24 @@ class CrashReconcileService:
                 )
                 conflicts.append(msg)
                 raise ConflictAbortError(msg)
+
+            row_placed = row.model_copy(
+                update={"media_target_placed": True, "updated_at": utc_now_iso()}
+            )
+            self.db.upsert_staging_journal(row_placed)
             try:
                 AtomicFS.link_no_overwrite(media_source, target_path)
             except FileExistsError as exc:
+                self.db.upsert_staging_journal(
+                    row_placed.model_copy(
+                        update={"media_target_placed": False, "updated_at": utc_now_iso()}
+                    )
+                )
                 if self._sources_intact(row):
-                    AtomicFS.unlink_if_exists(staged_tmp) if staged_tmp else None
-                    AtomicFS.unlink_if_exists(staged_xmp_tmp) if staged_xmp_tmp else None
+                    if staged_tmp is not None:
+                        AtomicFS.unlink_if_exists(staged_tmp)
+                    if staged_xmp_tmp is not None:
+                        AtomicFS.unlink_if_exists(staged_xmp_tmp)
                     rollback_journal_row(self.db, row)
                     return "rolled_back"
                 msg = f"Destination collision with missing source for {row.item_id}: {exc}"
@@ -310,10 +448,7 @@ class CrashReconcileService:
                 msg = f"Target hash mismatch after recovery move: {target_path}"
                 conflicts.append(msg)
                 raise ConflictAbortError(msg)
-            self.db.upsert_staging_journal(
-                row.model_copy(update={"media_target_placed": True, "updated_at": utc_now_iso()})
-            )
-            row = row.model_copy(update={"media_target_placed": True})
+            row = row_placed
 
         if xmp_target_path is not None and not xmp_exists:
             xmp_source = (
@@ -350,16 +485,14 @@ class CrashReconcileService:
                 conflicts.append(msg)
                 raise ConflictAbortError(msg)
 
-        # Unlink remaining sources and staged artifacts strictly after BOTH targets exist & verify
-        if current_path != target_path:
-            AtomicFS.unlink_if_exists(current_path)
-        if xmp_source_path is not None and xmp_source_path != xmp_target_path:
-            AtomicFS.unlink_if_exists(xmp_source_path)
-        if staged_tmp is not None and staged_tmp != target_path:
-            AtomicFS.unlink_if_exists(staged_tmp)
-        if staged_xmp_tmp is not None and staged_xmp_tmp != xmp_target_path:
-            AtomicFS.unlink_if_exists(staged_xmp_tmp)
-
+        self._unlink_sources_and_staged(
+            current_path=current_path,
+            xmp_source_path=xmp_source_path,
+            staged_tmp=staged_tmp,
+            staged_xmp_tmp=staged_xmp_tmp,
+            target_path=target_path,
+            xmp_target_path=xmp_target_path,
+        )
         commit_journal_completion(
             db=self.db,
             row=row,
@@ -372,6 +505,7 @@ class CrashReconcileService:
         return "completed"
 
     def _reconcile_pre_hash_row(self, row: StagingJournalRecord, conflicts: list[str]) -> str:
+        self._validate_row_sandbox(row, conflicts)
         if row.target_path is None:
             rollback_journal_row(self.db, row)
             return "rolled_back"
@@ -384,13 +518,11 @@ class CrashReconcileService:
         expected_media_hash = row.original_sha256
         expected_xmp_hash = row.original_xmp_sha256
 
-        target_exists = target_path.exists()
-        target_ok = target_exists and AtomicFS.sha256_file(target_path) == expected_media_hash
-        xmp_exists = xmp_target_path is not None and xmp_target_path.exists()
-        xmp_ok = (xmp_target_path is None) or (
-            xmp_exists
-            and expected_xmp_hash is not None
-            and AtomicFS.sha256_file(xmp_target_path) == expected_xmp_hash
+        target_exists, target_ok, xmp_exists, xmp_ok = self._check_destinations(
+            target_path=target_path,
+            xmp_target_path=xmp_target_path,
+            expected_media_hash=expected_media_hash,
+            expected_xmp_hash=expected_xmp_hash,
         )
 
         # Mismatched destination hash branch (AUD-002)
@@ -435,11 +567,14 @@ class CrashReconcileService:
                     conflicts.append(msg)
                     raise ConflictAbortError(msg)
 
-            if current_path != target_path:
-                AtomicFS.unlink_if_exists(current_path)
-            if xmp_source_path is not None and xmp_source_path != xmp_target_path:
-                AtomicFS.unlink_if_exists(xmp_source_path)
-
+            self._unlink_sources_and_staged(
+                current_path=current_path,
+                xmp_source_path=xmp_source_path,
+                staged_tmp=None,
+                staged_xmp_tmp=None,
+                target_path=target_path,
+                xmp_target_path=xmp_target_path,
+            )
             commit_journal_completion(
                 db=self.db,
                 row=row,
@@ -456,7 +591,9 @@ class CrashReconcileService:
             if not xmp_source_path.exists():
                 AtomicFS.move_no_overwrite(xmp_target_path, xmp_source_path)
             elif AtomicFS.sha256_file(xmp_source_path) == expected_xmp_hash:
-                AtomicFS.unlink_if_exists(xmp_target_path)
+                unlink_orphan_target_if_owned(
+                    xmp_target_path, xmp_source_path, expected_xmp_hash or ""
+                )
 
         rollback_journal_row(self.db, row)
         return "rolled_back"
@@ -496,28 +633,31 @@ class CrashReconcileService:
         cleaned_partial = 0
 
         referenced = {
-            str(Path(p).resolve(strict=False)) for p in self.db.list_all_referenced_staged_paths()
+            str(resolved_nfc_path(Path(p))) for p in self.db.list_all_referenced_staged_paths()
         }
         tmp_dir = self.config.tmp_staging_dir
         if tmp_dir.exists():
-            for root, _dirs, files in os.walk(tmp_dir):
+            for root, _dirs, files in os.walk(tmp_dir, followlinks=False):
                 root_p = Path(root)
                 for name in files:
                     fp = root_p / name
-                    resolved = str(fp.resolve(strict=False))
+                    if fp.is_symlink():
+                        continue
+                    resolved = str(resolved_nfc_path(fp))
                     if resolved not in referenced and AtomicFS.unlink_if_exists(fp):
                         cleaned_tmp += 1
 
         for scan_root in (self.config.resolved_staging_root, self.config.resolved_archive_root):
             if not scan_root.exists():
                 continue
-            for root, _dirs, files in os.walk(scan_root):
+            for root, _dirs, files in os.walk(scan_root, followlinks=False):
                 root_p = Path(root)
                 for name in files:
+                    fp = root_p / name
                     if (
-                        name.startswith(".__agent_")
-                        and name.endswith(".partial")
-                        and AtomicFS.unlink_if_exists(root_p / name)
+                        _AGENT_PARTIAL_RE.match(name)
+                        and not fp.is_symlink()
+                        and AtomicFS.unlink_if_exists(fp)
                     ):
                         cleaned_partial += 1
 

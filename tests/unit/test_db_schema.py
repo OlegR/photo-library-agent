@@ -11,6 +11,20 @@ from photo_library_agent.contracts import ArchiveItemRecord
 from photo_library_agent.db import SCHEMA_VERSION, LibraryDB
 
 
+def _sample_item(rel_path: str) -> ArchiveItemRecord:
+    return ArchiveItemRecord(
+        path=rel_path,
+        media_type="photo",
+        format_ext=".jpg",
+        size=123,
+        mtime=456,
+        original_sha256="a" * 64,
+        date_precision="exact",
+        date_source="internal_exif",
+        updated_at="2026-12-01T19:02:11+02:00",
+    )
+
+
 def test_schema_v1_creates_strictly_five_tables_and_pragmas(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "library.db"
     with LibraryDB(db_path) as db:
@@ -49,17 +63,7 @@ def test_transaction_rolls_back_on_exception_and_cursor_is_monotonic(tmp_path: P
     with LibraryDB(db_path) as db:
         with pytest.raises(RuntimeError, match="boom"), db.transaction():
             db.upsert_archive_item(
-                ArchiveItemRecord(
-                    path="2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).jpg",
-                    media_type="photo",
-                    format_ext=".jpg",
-                    size=123,
-                    mtime=456,
-                    original_sha256="a" * 64,
-                    date_precision="exact",
-                    date_source="internal_exif",
-                    updated_at="2026-12-01T19:02:11+02:00",
-                )
+                _sample_item("2026/12 Грудень/2026-12-01/2026-12-01 (19-02-11).jpg")
             )
             raise RuntimeError("boom")
 
@@ -71,6 +75,40 @@ def test_transaction_rolls_back_on_exception_and_cursor_is_monotonic(tmp_path: P
         assert c2.max_counter_seq == 20
         assert c2.anchor_date == "2009-07-02"
         assert c2.anchor_time == "10:00:00"
+
+
+def test_nested_savepoint_and_base_exception_rollback(tmp_path: Path) -> None:
+    db_path = tmp_path / "nested.db"
+    with LibraryDB(db_path) as db:
+        with db.transaction():
+            db.upsert_archive_item(_sample_item("keep.jpg"))
+            with pytest.raises(RuntimeError, match="inner"), db.transaction():
+                db.upsert_archive_item(_sample_item("discard.jpg"))
+                raise RuntimeError("inner")
+
+        paths = [item.path for item in db.list_archive_items()]
+        assert paths == ["keep.jpg"]
+
+        # BaseException (KeyboardInterrupt) must cleanly roll back and reset _tx_depth
+        with pytest.raises(KeyboardInterrupt), db.transaction():
+            db.upsert_archive_item(_sample_item("interrupted.jpg"))
+            raise KeyboardInterrupt()
+
+        assert db._tx_depth == 0
+        assert not db.conn.in_transaction
+        assert [item.path for item in db.list_archive_items()] == ["keep.jpg"]
+
+
+def test_chunked_delete_archive_items_handles_over_1000_paths(tmp_path: Path) -> None:
+    db_path = tmp_path / "bulk.db"
+    with LibraryDB(db_path) as db:
+        all_paths = [f"2026/01 Січень/item_{i:04d}.jpg" for i in range(1200)]
+        with db.transaction():
+            for p in all_paths:
+                db.upsert_archive_item(_sample_item(p))
+        deleted = db.delete_archive_items_by_paths(all_paths)
+        assert deleted == 1200
+        assert db.list_archive_items() == []
 
 
 def test_schema_rejects_future_schema_version(tmp_path: Path) -> None:

@@ -22,6 +22,7 @@ from photo_library_agent.contracts import (
 from photo_library_agent.core import PhotoLibraryCore
 from photo_library_agent.errors import (
     ConflictAbortError,
+    ExternalToolError,
     LockBusyError,
     PlanStaleError,
     PolicyError,
@@ -78,6 +79,12 @@ def _print_plan_summary(plan: DryRunPlan) -> None:
     table.add_row("OS Junk Cleanup Actions", str(len(plan.cleanup_actions)))
     table.add_row("Warnings", str(len(plan.warnings)))
     _stdout_console.print(table)
+    for action in plan.all_actions[:20]:
+        _stdout_console.print(
+            f"  [dim]{action.planned_action}[/dim] {action.current_path} -> {action.target_path}"
+        )
+    if len(plan.all_actions) > 20:
+        _stdout_console.print(f"  ... ({len(plan.all_actions) - 20} more actions)")
     for warning in plan.warnings:
         _stdout_console.print(f"[yellow]WARNING [{warning.code}]:[/yellow] {warning.message}")
 
@@ -86,10 +93,17 @@ def _handle_error(exc: Exception, json_mode: bool) -> int:
     exit_code = 2
     if isinstance(
         exc,
-        (VolumeIOError, PlanStaleError, ConflictAbortError, LockBusyError, PolicyError),
+        (
+            VolumeIOError,
+            ExternalToolError,
+            PlanStaleError,
+            ConflictAbortError,
+            LockBusyError,
+            PolicyError,
+        ),
     ):
         exit_code = exc.exit_code
-    elif isinstance(exc, (ValueError, ValidationError)):
+    elif isinstance(exc, (ValueError, ValidationError, FileNotFoundError)):
         exit_code = 2
 
     if json_mode:
@@ -100,6 +114,16 @@ def _handle_error(exc: Exception, json_mode: bool) -> int:
     else:
         _stderr_console.print(f"[red]{type(exc).__name__}:[/red] {exc}")
     return exit_code
+
+
+_CLI_HANDLED_ERRORS = (
+    PolicyError,
+    VolumeIOError,
+    ExternalToolError,
+    ValueError,
+    ValidationError,
+    FileNotFoundError,
+)
 
 
 @app.callback()
@@ -135,7 +159,7 @@ def reconcile_cmd(
     try:
         with _build_core(ctx) as core:
             report = core.reconcile()
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
     if json_output:
@@ -160,7 +184,7 @@ def index_cmd(
     try:
         with _build_core(ctx) as core:
             stats = core.index_archive()
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
     if json_output:
@@ -222,7 +246,7 @@ def ingest_cmd(
         with _build_core(ctx, tz=tz) as core:
             plan = core.plan_inbox_ingest(batch_tz=tz)
             _confirm_and_execute_plan(core, plan, yes=yes, json_output=json_output)
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
 
@@ -236,7 +260,7 @@ def apply_cmd(
     try:
         with _build_core(ctx) as core:
             result = core.execute_plan(plan_token)
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
     if json_output:
@@ -281,7 +305,7 @@ def needs_date_list_cmd(
     try:
         with _build_core(ctx) as core:
             batch = core.list_needs_date(criteria)
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
     if json_output:
@@ -340,5 +364,5 @@ def needs_date_resolve_cmd(
         with _build_core(ctx, tz=tz) as core:
             plan = core.plan_needs_date_resolution(criteria, resolution, batch_tz=tz)
             _confirm_and_execute_plan(core, plan, yes=yes, json_output=json_output)
-    except (PolicyError, VolumeIOError, ValueError, ValidationError) as exc:
+    except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc

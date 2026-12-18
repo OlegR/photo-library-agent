@@ -27,6 +27,12 @@ class ConflictAbortError(PolicyError):
     exit_code: int = 4
 
 
+class ExternalToolError(RuntimeError):
+    """Raised when an external media tool fails or is missing (CLI exit code 4)."""
+
+    exit_code: int = 4
+
+
 class VolumeIOError(RuntimeError):
     """Raised on system/volume I/O failures such as ENOSPC/EIO/EROFS/EACCES (CLI exit code 5)."""
 

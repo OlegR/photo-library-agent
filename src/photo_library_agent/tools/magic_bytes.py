@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,9 +22,11 @@ VIDEO_LEGACY_EXTS = frozenset({".avi", ".mpg", ".mpeg"})
 VIDEO_EXTS = VIDEO_SELF_CONTAINED_EXTS | VIDEO_LEGACY_EXTS
 
 ALLOWED_MEDIA_EXTS = PHOTO_EXTS | VIDEO_EXTS
+MAX_XMP_BYTES = 10 * 1024 * 1024  # 10 MiB DoS cap for untrusted XMP files
 
 _TIFF_MAGICS = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
 _HEIC_BRANDS = frozenset({b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis"})
+_MP4_BRAND_PREFIXES = (b"mp4", b"isom", b"iso2", b"iso5", b"iso6", b"avc1", b"dash", b"mp71")
 _EXIFTOOL_EXT_MAP: dict[str, frozenset[str]] = {
     ".jpg": frozenset({"JPG", "JPEG"}),
     ".jpeg": frozenset({"JPG", "JPEG"}),
@@ -55,6 +59,32 @@ class MagicInspectionResult:
     reason: str = ""
 
 
+def _read_regular_bounded(path: Path, max_bytes: int) -> tuple[bytes | None, str | None]:
+    """Read up to max_bytes from a regular non-symlink file safely (O_NOFOLLOW + fstat)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return None, f"unreadable_file: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "non_regular_file"
+        if st.st_size > max_bytes:
+            return None, "file_exceeds_max_bytes"
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(max_bytes + 1)
+            fd = -1
+        if len(data) > max_bytes:
+            return None, "file_exceeds_max_bytes"
+        return data, None
+    except OSError as exc:
+        return None, f"unreadable_file: {exc}"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _looks_like_other_container(header: bytes) -> bool:
     if header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a")):
         return True
@@ -68,10 +98,13 @@ def _looks_like_other_container(header: bytes) -> bool:
 
 
 def _inspect_xmp(path: Path) -> MagicInspectionResult:
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        return MagicInspectionResult("corrupted", ".xmp", "xmp", f"unreadable_xmp: {exc}")
+    raw, err = _read_regular_bounded(path, MAX_XMP_BYTES)
+    if err == "file_exceeds_max_bytes":
+        return MagicInspectionResult("corrupted", ".xmp", "xmp", "oversized_xmp")
+    if err == "non_regular_file":
+        return MagicInspectionResult("unsupported", ".xmp", "xmp", "non_regular_file")
+    if raw is None:
+        return MagicInspectionResult("corrupted", ".xmp", "xmp", err or "unreadable_xmp")
     if not raw.strip():
         return MagicInspectionResult("corrupted", ".xmp", "xmp", "empty_xmp")
     try:
@@ -106,9 +139,7 @@ def _check_isobmff_brands(ext: str, header: bytes) -> MagicInspectionResult:
     elif ext == ".mov":
         ok = b"qt  " in brands and not is_heif_brand
     elif ext == ".mp4":
-        ok = not is_heif_brand and any(
-            b.startswith((b"mp4", b"isom", b"iso2", b"avc1", b"dash")) for b in brands
-        )
+        ok = not is_heif_brand and any(b.startswith(_MP4_BRAND_PREFIXES) for b in brands)
     elif ext == ".m4v":
         ok = not is_heif_brand and (
             b"M4V " in brands or any(b.startswith((b"mp4", b"isom")) for b in brands)
@@ -122,7 +153,7 @@ def _check_isobmff_brands(ext: str, header: bytes) -> MagicInspectionResult:
 
 
 def inspect_magic_bytes(path: Path) -> MagicInspectionResult:
-    """Inspect 4 KB file header (or restricted XML for .xmp) against extension."""
+    """Inspect 4 KB file header (or restricted bounded XML for .xmp) against extension."""
     ext = path.suffix.lower()
     if ext == ".xmp":
         return _inspect_xmp(path)
@@ -130,11 +161,23 @@ def inspect_magic_bytes(path: Path) -> MagicInspectionResult:
         return MagicInspectionResult("unsupported", ext, "other", "excluded_extension")
 
     kind: Literal["photo", "video"] = "photo" if ext in PHOTO_EXTS else "video"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        with path.open("rb") as fh:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        return MagicInspectionResult("corrupted", ext, kind, f"unreadable_file: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return MagicInspectionResult("unsupported", ext, kind, "non_regular_file")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             header = fh.read(4096)
     except OSError as exc:
         return MagicInspectionResult("corrupted", ext, kind, f"unreadable_file: {exc}")
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
     if not header:
         return MagicInspectionResult("corrupted", ext, kind, "empty_file")

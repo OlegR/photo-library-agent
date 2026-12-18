@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -29,6 +31,9 @@ from photo_library_agent.contracts import (
 )
 from photo_library_agent.db.schema import ensure_schema
 
+_DELETE_CHUNK_SIZE = 500
+_VALID_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "TRUNCATE"})
+
 
 def utc_now_iso() -> str:
     """Return current UTC ISO-8601 timestamp."""
@@ -47,7 +52,9 @@ class LibraryDB:
         """Open connection with ADR-001 PRAGMAs and ensure schema_version = 1."""
         if self._conn is not None:
             return self._conn
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with contextlib.suppress(OSError):
+            os.chmod(self.db_path.parent, 0o700)
         conn = sqlite3.connect(self.db_path, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
@@ -58,6 +65,8 @@ class LibraryDB:
             conn.execute("PRAGMA temp_store = MEMORY;")
             conn.execute("PRAGMA cache_size = -32768;")
             ensure_schema(conn)
+            with contextlib.suppress(OSError):
+                os.chmod(self.db_path, 0o600)
         except Exception:
             conn.close()
             raise
@@ -84,26 +93,41 @@ class LibraryDB:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Execute block inside an explicit BEGIN IMMEDIATE transaction."""
+        """Execute block inside BEGIN IMMEDIATE (outer) or SAVEPOINT (nested)."""
         connection = self.connect()
-        is_outer = self._tx_depth == 0
+        depth = self._tx_depth
+        is_outer = depth == 0
+        sp_name = f"sp_{depth}"
         if is_outer:
             connection.execute("BEGIN IMMEDIATE;")
+        else:
+            connection.execute(f"SAVEPOINT {sp_name};")
         self._tx_depth += 1
         try:
             yield connection
-        except Exception:
+        except BaseException:
             self._tx_depth -= 1
-            if is_outer and connection.in_transaction:
-                connection.execute("ROLLBACK;")
+            if is_outer:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK;")
+            else:
+                if connection.in_transaction:
+                    connection.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
+                    connection.execute(f"RELEASE SAVEPOINT {sp_name};")
             raise
         else:
             self._tx_depth -= 1
-            if is_outer and connection.in_transaction:
-                connection.execute("COMMIT;")
+            if is_outer:
+                if connection.in_transaction:
+                    connection.execute("COMMIT;")
+            else:
+                if connection.in_transaction:
+                    connection.execute(f"RELEASE SAVEPOINT {sp_name};")
 
     def checkpoint_wal(self, mode: Literal["PASSIVE", "FULL", "TRUNCATE"] = "FULL") -> None:
         """Flush WAL frames into the main database file."""
+        if mode not in _VALID_CHECKPOINT_MODES:
+            raise ValueError(f"Unsupported WAL checkpoint mode: {mode!r}")
         self.conn.execute(f"PRAGMA wal_checkpoint({mode});")
 
     def get_index_metadata(self) -> IndexMetadataRecord:
@@ -119,6 +143,13 @@ class LibraryDB:
             perceptual_hash_algo_version=str(row["perceptual_hash_algo_version"]),
             last_scan_at=cast(str | None, row["last_scan_at"]),
         )
+
+    def update_last_scan_at(self, last_scan_at: str) -> None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE index_metadata SET last_scan_at = ? WHERE id = 1",
+                (last_scan_at,),
+            )
 
     def increment_index_version(self, last_scan_at: str | None = None) -> int:
         """Increment index_version atomically and optionally update last_scan_at."""
@@ -220,13 +251,17 @@ class LibraryDB:
     def delete_archive_items_by_paths(self, paths: Sequence[str]) -> int:
         if not paths:
             return 0
+        deleted = 0
         with self.transaction() as conn:
-            placeholders = ",".join("?" for _ in paths)
-            cur = conn.execute(
-                f"DELETE FROM archive_items WHERE path IN ({placeholders})",
-                tuple(paths),
-            )
-            return cur.rowcount
+            for offset in range(0, len(paths), _DELETE_CHUNK_SIZE):
+                chunk = paths[offset : offset + _DELETE_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(
+                    f"DELETE FROM archive_items WHERE path IN ({placeholders})",
+                    tuple(chunk),
+                )
+                deleted += cur.rowcount
+        return deleted
 
     def get_folder_cursor(self, folder_key: str) -> FolderCursorRecord | None:
         row = self.conn.execute(
