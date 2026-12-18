@@ -1,8 +1,9 @@
-# macOS
+# macOS & Windows OS junk
 .DS_Store
 .AppleDouble
 .LSOverride
 ._*
+Thumbs.db
 
 # Python
 __pycache__/
@@ -32,10 +33,15 @@ venv/
 ENV/
 env/
 
-# Environment variables & secrets
+# Environment variables & secrets/keys
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
 
 # Local databases, caches & logs
 *.db
@@ -102,6 +108,30 @@ photo_sandbox/
 *.MPG
 *.mpeg
 *.MPEG
+
+# Excluded media formats (public-repo hygiene)
+*.webp
+*.WEBP
+*.gif
+*.GIF
+*.mkv
+*.MKV
+*.mts
+*.MTS
+*.m2ts
+*.M2TS
+*.wmv
+*.WMV
+*.raf
+*.RAF
+*.orf
+*.ORF
+*.rw2
+*.RW2
+*.pef
+*.PEF
+*.cr3
+*.CR3
 
 # Sidecars
 *.xmp

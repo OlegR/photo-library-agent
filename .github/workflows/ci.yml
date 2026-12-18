@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ci:
+    name: Linux CI (Ruff, Mypy, Pytest, Privacy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ExifTool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libimage-exiftool-perl
+          exiftool -ver
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and sync dependencies
+        run: |
+          uv python install
+          uv sync --locked
+
+      - name: Check code formatting (ruff format)
+        run: uv run ruff format --check src tests scripts
+
+      - name: Lint code (ruff check)
+        run: uv run ruff check src tests scripts
+
+      - name: Run static type checks (mypy --strict)
+        run: uv run mypy --strict src
+
+      - name: Run test suite (pytest)
+        run: uv run pytest -q
+
+      - name: Run repository privacy & artifact check
+        run: python3 scripts/privacy_check.py
+
+  macos-ci:
+    name: macOS CI (APFS, ExifTool, Pytest)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ensure ExifTool is installed
+        run: |
+          command -v exiftool >/dev/null || brew install exiftool
+          exiftool -ver
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and sync dependencies
+        run: |
+          uv python install
+          uv sync --locked
+
+      - name: Run test suite (pytest)
+        run: uv run pytest -q

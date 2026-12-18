@@ -1,0 +1,62 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "photo-library-agent"
+version = "0.1.0"
+description = "Local-first, privacy-preserving deterministic photo and video library ingestion agent."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "defusedxml>=0.7.1",
+    "numpy>=2.0.0",
+    "pillow>=11.0.0",
+    "pillow-heif>=1.0.0",
+    "pydantic>=2.10.0",
+    "rawpy>=0.24.0",
+    "rich>=13.9.0",
+    "timezonefinder>=9.0.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+photo-agent = "photo_library_agent.cli:app"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "types-defusedxml>=0.7.0.20240218",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/photo_library_agent"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src"
+packages = ["photo_library_agent"]
+warn_unused_ignores = true
+show_error_codes = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "integration: tests invoking real ExifTool or filesystem integration",
+]
