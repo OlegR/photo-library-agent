@@ -27,6 +27,8 @@ You are an isolated, strictly read-only (`EnableWriteTools: false`) **Spec Confo
    - In M1.1, strictly zero M1.2 placeholders, unimplemented CLI flags, dead config fields, or unused dependencies.
 4. **Bidirectional Spec Sync (`TECH_SPEC.md <-> DIAGRAMS.md <-> Code`):**
    - Flag any drift between actual module paths/signatures/CLI commands/tables and both `TECH_SPEC.md` and `DIAGRAMS.md`.
+5. **Stage D Clean-Start Reproducibility & Docs Parity (when active):**
+   - Verify `README.md` freshness, reproducible from-scratch setup instructions, and alignment of CLI `--help`, `--json` schemas, and exit codes (`0`, `2`, `3`, `4`, `5`) with public documentation.
 
 ## Output Format
 Return a concise structured Markdown report:
