@@ -124,7 +124,9 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "local_user_path",
-        re.compile(r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\Users\\[A-Za-z0-9._-]+)"),
+        re.compile(
+            r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|(?i:C:[\\/]+Users[\\/][A-Za-z0-9._-]+))"
+        ),
     ),
     (
         "email_address",
@@ -158,25 +160,54 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+def _split_nul_paths(raw: bytes) -> list[str]:
+    return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\0") if p]
+
+
 def list_target_files(staged_only: bool) -> list[str]:
     if staged_only:
-        cmd = ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"]
-        return [f for f in subprocess.check_output(cmd, text=True).splitlines() if f.strip()]
-    tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-    untracked = subprocess.check_output(
-        ["git", "ls-files", "--others", "--exclude-standard"], text=True
-    ).splitlines()
-    return sorted({f for f in (*tracked, *untracked) if f.strip()})
+        cmd = [
+            "git",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+        ]
+        return _split_nul_paths(subprocess.check_output(cmd))
+    tracked = _split_nul_paths(
+        subprocess.check_output(["git", "-c", "core.quotePath=false", "ls-files", "-z"])
+    )
+    untracked = _split_nul_paths(
+        subprocess.check_output(
+            [
+                "git",
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ]
+        )
+    )
+    return sorted({f for f in (*tracked, *untracked) if f})
 
 
 def _staged_symlink_paths() -> set[str]:
-    out = subprocess.check_output(["git", "ls-files", "--stage"], text=True)
+    raw = subprocess.check_output(
+        ["git", "-c", "core.quotePath=false", "ls-files", "--stage", "-z"]
+    )
     symlinks: set[str] = set()
-    for line in out.splitlines():
-        if line.startswith("120000 "):
-            parts = line.split("\t", 1)
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        if entry.startswith(b"120000 "):
+            parts = entry.split(b"\t", 1)
             if len(parts) == 2:
-                symlinks.add(parts[1])
+                symlinks.add(parts[1].decode("utf-8", errors="surrogateescape"))
     return symlinks
 
 

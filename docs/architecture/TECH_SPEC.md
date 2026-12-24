@@ -112,7 +112,7 @@ photo-library-agent/
 │   │   ├── magic_bytes.py             # Pure-Python 4 KB header prefilter + defusedxml (10 MB XMP cap + deep TIFF/MOV check)
 │   │   ├── exiftool_adapter.py        # Single persistent -stay_open True process + error classifier
 │   │   ├── media_decoder.py           # Pillow + pillow-heif + RAW preview + [M1.2] phash_dct64_v1 & Laplacian
-│   │   ├── fs_tx.py                   # ReadOnlyArchiveFS, AtomicFS (flock, os.link/unlink, __agent_uuid.partial)
+│   │   ├── fs_tx.py                   # ReadOnlyArchiveFS, AtomicFS (os.link/unlink, copy_to_staged, .__agent_uuid.partial)
 │   │   ├── video_adapter.py           # [M1.2 only] ffprobe/ffmpeg keyframe extraction
 │   │   └── vlm_provider.py            # [M1.2 only] LocalModelProvider protocol + loopback Ollama adapter
 │   ├── agent/                         # [M1.2 only] ReAct AgentExecutor + confirmation-gated preference tools

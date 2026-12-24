@@ -251,7 +251,7 @@ class AtomicFS:
     @staticmethod
     def cleanup_empty_dirs(root: Path) -> int:
         """Remove empty subdirectories inside root (never root itself or symlinks)."""
-        if not root.exists():
+        if root.is_symlink() or not root.exists():
             return 0
         removed = 0
         root_resolved = root.resolve(strict=False)

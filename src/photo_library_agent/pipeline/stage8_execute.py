@@ -29,7 +29,10 @@ from photo_library_agent.pipeline.crash_reconcile import (
     resolved_nfc_path,
     unlink_orphan_target_if_owned,
 )
-from photo_library_agent.pipeline.naming import is_within_dir, resolve_staging_path
+from photo_library_agent.pipeline.naming import (
+    is_safe_regular_file,
+    resolve_staging_path,
+)
 from photo_library_agent.tools.exiftool_adapter import (
     ExifToolBatchAdapter,
     ExifToolCorruptedFileError,
@@ -54,12 +57,7 @@ _MINIMAL_XMP_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 def _format_exiftool_datetime(iso_ts: str, tz_spec: str | None) -> tuple[str, str, str]:
     """Return (local_with_offset, local_naive, utc_naive) in ExifTool YYYY:MM:DD HH:MM:SS fmt."""
     dt = datetime.fromisoformat(iso_ts)
-    tz = parse_timezone_spec(tz_spec) if dt.tzinfo is None or tz_spec is not None else dt.tzinfo
-    assert tz is not None
-    if dt.tzinfo is None:
-        local_dt = dt.replace(tzinfo=tz)
-    else:
-        local_dt = dt.astimezone(tz) if tz_spec is not None else dt
+    local_dt = dt.replace(tzinfo=parse_timezone_spec(tz_spec)) if dt.tzinfo is None else dt
 
     offset = local_dt.utcoffset()
     if offset is None:
@@ -96,6 +94,7 @@ def _build_exiftool_tags(action: PlannedAction) -> dict[str, str]:
             "Keys:CreationDate": local_with_offset,
             "QuickTime:CreationDate": local_with_offset,
             "XMP:DateCreated": local_with_offset,
+            "QuickTime:CreateDate": utc_naive,
             "QuickTime:MediaCreateDate": utc_naive,
             "QuickTime:TrackCreateDate": utc_naive,
         }
@@ -346,7 +345,13 @@ class StagingTxManager:
                 return "QUARANTINED"
         else:
             staged_tmp = self.config.tmp_staging_dir / f"{action.item_id}{ext}"
-            AtomicFS.copy_to_staged(current_path, staged_tmp)
+            copied_sha = AtomicFS.copy_to_staged(current_path, staged_tmp)
+            if copied_sha != action.original_sha256:
+                AtomicFS.unlink_if_exists(staged_tmp)
+                raise ConflictAbortError(
+                    f"Source changed before staged copy for {current_path} "
+                    f"(expected {action.original_sha256}, got {copied_sha})."
+                )
             try:
                 self.exiftool.write_tags_staged(staged_tmp, tags, is_xmp=False)
                 post_edit_sha = AtomicFS.sha256_file(staged_tmp)
@@ -566,7 +571,7 @@ class StagingTxManager:
         )
         xmp_src = Path(row.xmp_source_path) if row.xmp_source_path else None
         corr_xmp: Path | None = None
-        if xmp_src is not None and xmp_src.is_file():
+        if xmp_src is not None and xmp_src.is_file() and not xmp_src.is_symlink():
             corr_xmp = resolve_staging_path(
                 corrupted_dir,
                 f"{corr_media.name}.xmp",
@@ -662,9 +667,8 @@ class StagingTxManager:
             p = Path(cleanup.path)
             if (
                 cleanup.kind == "os_junk"
-                and not p.is_symlink()
                 and is_os_junk(p.name)
-                and is_within_dir(p, inbox)
+                and is_safe_regular_file(p, inbox)
                 and AtomicFS.unlink_if_exists(p)
             ):
                 removed += 1

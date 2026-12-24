@@ -37,7 +37,8 @@ class ExifToolDisallowedMutationError(ValueError):
 
 
 _NON_MUTATED_MEDIA_EXTS = RAW_EXTS | VIDEO_LEGACY_EXTS
-_VALID_TAG_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)?$")
+_VALID_TAG_KEY_RE = re.compile(r"^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*(?::[A-Za-z0-9_]+)?$")
+MAX_EXIFTOOL_OUTPUT_BYTES = 64 * 1024 * 1024
 
 _SYSTEM_IO_RE = re.compile(
     r"(?:no space left on device|permission denied|read-only file system|"
@@ -127,6 +128,7 @@ class _StreamReader:
 
     def read_until_sentinel(self, sentinel: str, deadline: float) -> list[str]:
         lines: list[str] = []
+        total_bytes = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -139,6 +141,11 @@ class _StreamReader:
                 raise RuntimeError("ExifTool process stream closed unexpectedly.")
             if item.strip() == sentinel:
                 return lines
+            total_bytes += len(item.encode("utf-8", errors="replace"))
+            if total_bytes > MAX_EXIFTOOL_OUTPUT_BYTES:
+                raise RuntimeError(
+                    f"ExifTool output exceeded {MAX_EXIFTOOL_OUTPUT_BYTES} byte buffer limit."
+                )
             lines.append(item)
 
 
@@ -486,6 +493,16 @@ class ExifToolBatchAdapter:
 
     def extract_raw_preview(self, raw_path: Path) -> bytes | None:
         """Extract embedded PreviewImage or JpgFromRaw bytes without Bayer demosaic."""
+        import stat as _stat
+
+        try:
+            lst = raw_path.lstat()
+        except OSError as exc:
+            raise ExifToolCorruptedFileError(f"Unreadable RAW file {raw_path}: {exc}") from exc
+        if _stat.S_ISLNK(lst.st_mode) or not _stat.S_ISREG(lst.st_mode):
+            raise ExifToolCorruptedFileError(
+                f"Refusing non-regular or symlink RAW path: {raw_path}"
+            )
         abs_path = _canonicalize_for_execve(raw_path)
         for tag in ("-PreviewImage", "-JpgFromRaw"):
             try:
@@ -508,6 +525,10 @@ class ExifToolBatchAdapter:
                 raise err
             if isinstance(err, ExifToolCorruptedFileError):
                 raise err
+            if len(proc.stdout) > MAX_EXIFTOOL_OUTPUT_BYTES:
+                raise ExifToolCorruptedFileError(
+                    f"Extracted preview exceeded {MAX_EXIFTOOL_OUTPUT_BYTES} byte limit: {raw_path}"
+                )
             if proc.stdout:
                 return proc.stdout
         return None

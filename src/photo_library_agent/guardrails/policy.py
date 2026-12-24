@@ -70,7 +70,19 @@ class GuardrailsPolicy:
         staging_root: Path,
         data_dir: Path,
     ) -> None:
-        """Enforce Mutual Non-Overlap Invariant across both logical and resolved roots."""
+        """Enforce Mutual Non-Overlap Invariant across logical, resolved & symlink-free roots."""
+        for label, root in (
+            ("archive_root", archive_root),
+            ("staging_root", staging_root),
+            ("data_dir", data_dir),
+        ):
+            if root.is_symlink():
+                raise PolicyError(f"{label} must not be a symlink: {root}")
+        for forbidden_sub in ("_inbox", "_needs_date", "_review", ".tmp_staging"):
+            sub_abs = Path(os.path.abspath(staging_root)) / forbidden_sub
+            if sub_abs.is_symlink():
+                raise PolicyError(f"Staging workspace directory must not be a symlink: {sub_abs}")
+
         variants = (
             (
                 Path(os.path.abspath(archive_root)),
@@ -102,12 +114,18 @@ class GuardrailsPolicy:
                     )
 
     @staticmethod
-    def assert_within_sandbox(path: Path, allowed_root: Path) -> Path:
+    def assert_within_sandbox(
+        path: Path, allowed_root: Path, *, strict_child: bool = False
+    ) -> Path:
         """Verify resolved path sits within allowed_root (protects against traversal/symlinks)."""
         resolved_root = allowed_root.resolve(strict=False)
         resolved_path = path.resolve(strict=False)
         if not resolved_path.is_relative_to(resolved_root):
             raise PolicyError(f"Path {resolved_path} escapes allowed sandbox root {resolved_root}.")
+        if strict_child and resolved_path == resolved_root:
+            raise PolicyError(
+                f"File path {resolved_path} must be inside root directory {resolved_root}."
+            )
         return resolved_path
 
     @contextmanager
@@ -116,10 +134,13 @@ class GuardrailsPolicy:
         lock_path = self.config.lock_file
         try:
             lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
         except OSError as exc:
             if exc.errno in _VOLUME_IO_ERRNOS:
                 raise VolumeIOError(f"Cannot open lock file {lock_path}: {exc}") from exc
+            if exc.errno == errno.ELOOP:
+                raise PolicyError(f"Lock file must not be a symlink: {lock_path}") from exc
             raise
         try:
             try:
@@ -136,6 +157,8 @@ class GuardrailsPolicy:
     def _walk_inbox_files(self) -> list[ScopedFileSnapshot]:
         snapshots: list[ScopedFileSnapshot] = []
         inbox = self.config.inbox_dir
+        if inbox.is_symlink():
+            raise PolicyError(f"_inbox directory must not be a symlink: {inbox}")
         if not inbox.exists():
             return snapshots
         for root, dirs, files in os.walk(inbox, followlinks=False):
@@ -222,6 +245,15 @@ class GuardrailsPolicy:
             )
 
         plan = DryRunPlan.model_validate_json(record.plan_payload_json)
+        if (
+            plan.plan_token != record.plan_token
+            or plan.mode != record.mode
+            or plan.index_version != record.index_version
+        ):
+            db.transition_plan_status(plan_token, "PENDING", "ABORTED")
+            raise PolicyError(
+                f"Tampered DryRunPlan payload headers detected for token {plan_token}."
+            )
         expires_at = plan.expires_at
         if expires_at.tzinfo is None:
             expires_at = expires_at.replace(tzinfo=UTC)
@@ -245,7 +277,6 @@ class GuardrailsPolicy:
         return plan
 
     def _verify_plan_sandbox_paths(self, db: LibraryDB, plan: DryRunPlan) -> None:
-        staging_root = self.config.resolved_staging_root
         archive_root = self.config.resolved_archive_root
         inbox_dir = self.config.inbox_dir
         needs_dir = self.config.needs_date_dir
@@ -254,36 +285,67 @@ class GuardrailsPolicy:
         try:
             for action in plan.all_actions:
                 uuid.UUID(action.item_id)
-                self.assert_within_sandbox(Path(action.source_path), staging_root)
-                self.assert_within_sandbox(Path(action.current_path), staging_root)
+                self.assert_within_sandbox(Path(action.source_path), inbox_dir, strict_child=True)
+                cur_p = Path(action.current_path)
+                if plan.mode == "NEEDS_DATE_REENTRY":
+                    self.assert_within_sandbox(cur_p, needs_dir, strict_child=True)
+                else:
+                    try:
+                        self.assert_within_sandbox(cur_p, inbox_dir, strict_child=True)
+                    except PolicyError:
+                        self.assert_within_sandbox(cur_p, needs_dir, strict_child=True)
                 if action.xmp_source_path is not None:
-                    self.assert_within_sandbox(Path(action.xmp_source_path), staging_root)
+                    xmp_s = Path(action.xmp_source_path)
+                    if plan.mode == "NEEDS_DATE_REENTRY":
+                        self.assert_within_sandbox(xmp_s, needs_dir, strict_child=True)
+                    else:
+                        try:
+                            self.assert_within_sandbox(xmp_s, inbox_dir, strict_child=True)
+                        except PolicyError:
+                            self.assert_within_sandbox(xmp_s, needs_dir, strict_child=True)
 
                 target_p = Path(action.target_path)
                 if action.planned_action == "ARCHIVE":
-                    self.assert_within_sandbox(target_p, archive_root)
+                    self.assert_within_sandbox(target_p, archive_root, strict_child=True)
                 elif action.planned_action == "NEEDS_DATE":
-                    self.assert_within_sandbox(target_p, needs_dir)
+                    self.assert_within_sandbox(target_p, needs_dir, strict_child=True)
                 else:
-                    self.assert_within_sandbox(target_p, review_dir)
+                    self.assert_within_sandbox(target_p, review_dir, strict_child=True)
 
                 if action.xmp_target_path is not None:
                     xmp_t = Path(action.xmp_target_path)
-                    if not (
-                        xmp_t.resolve(strict=False).is_relative_to(archive_root)
-                        or xmp_t.resolve(strict=False).is_relative_to(needs_dir)
-                        or xmp_t.resolve(strict=False).is_relative_to(review_dir)
-                    ):
-                        raise PolicyError(f"XMP target escapes allowed roots: {xmp_t}")
+                    if action.planned_action == "ARCHIVE":
+                        try:
+                            self.assert_within_sandbox(xmp_t, archive_root, strict_child=True)
+                        except PolicyError:
+                            self.assert_within_sandbox(xmp_t, review_dir, strict_child=True)
+                    elif action.planned_action == "NEEDS_DATE":
+                        self.assert_within_sandbox(xmp_t, needs_dir, strict_child=True)
+                    else:
+                        self.assert_within_sandbox(xmp_t, review_dir, strict_child=True)
 
             for cleanup in plan.cleanup_actions:
-                self.assert_within_sandbox(Path(cleanup.path), inbox_dir)
+                if cleanup.kind != "os_junk" or not is_os_junk(Path(cleanup.path).name):
+                    raise PolicyError(f"Unauthorized cleanup action in plan: {cleanup.path}")
+                self.assert_within_sandbox(Path(cleanup.path), inbox_dir, strict_child=True)
         except (ValueError, PolicyError) as exc:
             db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
             raise PolicyError(f"Invalid DryRunPlan sandbox/UUID payload: {exc}") from exc
 
     def _verify_source_scope(self, db: LibraryDB, plan: DryRunPlan) -> None:
         expected_map = {snap.path: (snap.size, snap.mtime_ns) for snap in plan.source_scope}
+
+        for action in plan.all_actions:
+            if action.current_path not in expected_map:
+                db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
+                raise PolicyError(
+                    f"Action current_path missing from source_scope: {action.current_path}"
+                )
+            if action.xmp_source_path is not None and action.xmp_source_path not in expected_map:
+                db.transition_plan_status(plan.plan_token, "PENDING", "ABORTED")
+                raise PolicyError(
+                    f"Action xmp_source_path missing from source_scope: {action.xmp_source_path}"
+                )
 
         actual_map: dict[str, tuple[int, int]] = {}
         if plan.mode == "INBOX":

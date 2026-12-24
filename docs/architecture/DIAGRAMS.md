@@ -304,7 +304,8 @@ classDiagram
 
     class MediaDecoder {
         <<PillowHeifNumPy>>
-        +compute_pixel_hash_v1(path) str
+        +compute_pixel_hash_and_dims(path) DecodedImageInfo
+        +decode_pixel_hashes_batch(paths) dict
         +compute_phash_dct64_v1_M12(img) int
         +score_blur_exposure_M12(img) QualityMetrics
     }
@@ -322,15 +323,18 @@ classDiagram
 
     class AtomicFS {
         <<AtomicLinkPrimitive>>
+        +link_no_overwrite(src, dst) Path
+        +copy_to_staged(src, dst) str
         +move_no_overwrite(src, dst) void
-        +unlink_post_commit(path) void
+        +unlink_if_exists(path) bool
     }
 
     class LibraryDB {
         <<SQLiteWALStore>>
         +transaction() ContextManager
         +upsert_archive_item(row)
-        +update_journal_row(row)
+        +upsert_staging_journal(row)
+        +list_approx_archive_items() list
         +get_folder_cursor(key)
         +save_plan(plan)
     }
@@ -502,7 +506,7 @@ erDiagram
         int perceptual_hash "M1.2 64-bit phash_dct64_v1"
         int exif_completeness_score "0 to 5 EXIF quality score"
         text content_identifier "Live Photo link"
-        text date_precision "exact, filename_parsed, approx, legacy_unparsed"
+        text date_precision "exact, filename_parsed, shifted_clock, day_approx, month_approx, year_approx, legacy_unparsed"
         text date_source
         text approx_bucket
         text resolved_timestamp

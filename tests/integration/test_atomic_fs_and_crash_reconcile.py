@@ -35,6 +35,7 @@ from photo_library_agent.tools.exiftool_adapter import (
 from photo_library_agent.tools.fs_tx import AtomicFS, ReadOnlyArchiveFS
 from tests.fixtures.synthetic import (
     make_workspace_config,
+    write_synthetic_dng,
     write_synthetic_jpeg,
     write_synthetic_png,
     write_synthetic_xmp,
@@ -707,3 +708,141 @@ def test_stage8_dec037_xmp_abort_cleans_orphan_and_preserves_needs_date_rollback
             StagingTxManager(cfg, db, et).execute(plan_io)
         rec_io = db.get_dry_run_plan(plan_io.plan_token)
         assert rec_io is not None and rec_io.status == "ABORTED"
+
+
+def test_crash_reconcile_exdev_step1b_cleanup_staged_copy_tamper_and_ds_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = make_workspace_config(tmp_path)
+    src_dng = write_synthetic_dng(cfg.inbox_dir / "ex.dng")
+    src_xmp = write_synthetic_xmp(cfg.inbox_dir / "ex.dng.xmp")
+    staged_xmp = cfg.tmp_staging_dir / "exdev-1.dng.xmp"
+    AtomicFS.copy_to_staged(src_xmp, staged_xmp)
+    dst_dng = cfg.archive_root / "2026" / "ex.dng"
+    dst_xmp = cfg.archive_root / "2026" / "ex.dng.xmp"
+    now_iso = utc_now_iso()
+
+    real_os_link = os.link
+
+    def exdev_across_roots(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(src).parent != Path(dst).parent:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        real_os_link(src, dst)
+
+    # 1. Step 1b XMP FileExistsError rollback must clean both orphan target AND EXDEV .partial!
+    AtomicFS.ensure_parent_dir(dst_xmp)
+    dst_xmp.write_text("<x:xmpmeta>external</x:xmpmeta>", encoding="utf-8")
+    with LibraryDB(cfg.db_path) as db:
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id="exdev-rollback",
+                item_type="MEDIA",
+                source_path=str(src_dng),
+                current_path=str(src_dng),
+                staged_xmp_tmp_path=str(staged_xmp),
+                target_path=str(dst_dng),
+                xmp_source_path=str(src_xmp),
+                xmp_target_path=str(dst_xmp),
+                original_sha256=AtomicFS.sha256_file(src_dng),
+                original_xmp_sha256=AtomicFS.sha256_file(src_xmp),
+                post_edit_xmp_sha256=AtomicFS.sha256_file(staged_xmp),
+                execution_state="STAGED_METADATA_WRITTEN",
+                planned_action="ARCHIVE",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        monkeypatch.setattr(os, "link", exdev_across_roots)
+        rep_rb = CrashReconcileService(cfg, db).reconcile_all()
+        monkeypatch.undo()
+        assert rep_rb.rolled_back_count == 1
+        assert not dst_dng.exists()
+        assert not list(dst_dng.parent.glob(".__agent_*.partial"))
+        assert src_dng.exists() and src_xmp.exists()
+
+    # 2. Step 1b happy EXDEV recovery cleans EXDEV .partial witness after placement + unlink!
+    dst_xmp.unlink()
+    AtomicFS.copy_to_staged(src_xmp, staged_xmp)
+    with LibraryDB(cfg.db_path) as db:
+        db.upsert_staging_journal(
+            StagingJournalRecord(
+                item_id="exdev-commit",
+                item_type="MEDIA",
+                source_path=str(src_dng),
+                current_path=str(src_dng),
+                staged_xmp_tmp_path=str(staged_xmp),
+                target_path=str(dst_dng),
+                xmp_source_path=str(src_xmp),
+                xmp_target_path=str(dst_xmp),
+                original_sha256=AtomicFS.sha256_file(src_dng),
+                original_xmp_sha256=AtomicFS.sha256_file(src_xmp),
+                post_edit_xmp_sha256=AtomicFS.sha256_file(staged_xmp),
+                execution_state="STAGED_METADATA_WRITTEN",
+                planned_action="ARCHIVE",
+                created_at=now_iso,
+                updated_at=now_iso,
+            )
+        )
+        monkeypatch.setattr(os, "link", exdev_across_roots)
+        rep_ok = CrashReconcileService(cfg, db).reconcile_all()
+        monkeypatch.undo()
+        assert rep_ok.reconciled_staged_count == 1
+        assert dst_dng.exists() and dst_xmp.exists()
+        assert not list(dst_dng.parent.glob(".__agent_*.partial"))
+        assert not src_dng.exists() and not src_xmp.exists()
+
+    # 3. SEC-007.4: copy_to_staged hash mismatch aborts cleanly; .DS_Store dir in _inbox ignored
+    tamper_jpg = write_synthetic_jpeg(cfg.inbox_dir / "tamper.jpg", size=(10, 10))
+    ds_dir = cfg.inbox_dir / ".DS_Store"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    (ds_dir / "keep.txt").write_text("non-empty-dir", encoding="utf-8")
+    now_dt = datetime.now(UTC)
+    from photo_library_agent.contracts import CleanupAction
+
+    with LibraryDB(cfg.db_path) as db, ExifToolBatchAdapter() as et:
+        item_t = str(uuid.uuid4())
+        plan_t = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now_dt,
+            expires_at=now_dt + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+            source_scope=_scope_for(tamper_jpg),
+            archive_actions=[
+                PlannedAction(
+                    item_id=item_t,
+                    item_type="MEDIA",
+                    source_path=str(tamper_jpg),
+                    current_path=str(tamper_jpg),
+                    target_path=str(cfg.archive_root / "2026" / "tamper.jpg"),
+                    planned_action="ARCHIVE",
+                    original_sha256="0" * 64,
+                    file_size=tamper_jpg.stat().st_size,
+                    date_precision="exact",
+                    date_source="filename_parsed",
+                    resolved_timestamp="2026-12-01T10:00:00+02:00",
+                    requires_staged_write=True,
+                )
+            ],
+        )
+        db.save_dry_run_plan(plan_t)
+        db.transition_plan_status(plan_t.plan_token, "PENDING", "EXECUTING")
+        with pytest.raises(ConflictAbortError, match="Source changed before staged copy"):
+            StagingTxManager(cfg, db, et).execute(plan_t)
+        assert not (cfg.tmp_staging_dir / f"{item_t}.jpg").exists()
+
+        # Empty plan with CleanupAction pointing to .DS_Store directory skips without crashing
+        plan_ds = DryRunPlan(
+            plan_token=str(uuid.uuid4()),
+            created_at=now_dt,
+            expires_at=now_dt + timedelta(hours=24),
+            index_version=0,
+            mode="INBOX",
+            source_scope=[],
+            cleanup_actions=[CleanupAction(path=str(ds_dir))],
+        )
+        db.save_dry_run_plan(plan_ds)
+        db.transition_plan_status(plan_ds.plan_token, "PENDING", "EXECUTING")
+        res_ds = StagingTxManager(cfg, db, et).execute(plan_ds)
+        assert res_ds.unlinked_junk_count == 0
+        assert ds_dir.is_dir()
