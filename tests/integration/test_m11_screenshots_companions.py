@@ -31,7 +31,7 @@ def test_m11_screenshots_dims_tags_prefixes_and_companion_cascade(tmp_path: Path
         p_nd = core.plan_inbox_ingest()
         assert len(p_nd.needs_date_actions) == 1
         core.execute_plan(p_nd.plan_token)
-        assert (cfg.needs_date_dir / nd_mov.name).exists()
+        assert (cfg.needs_date_dir / "IMG_0010.mov").exists()
 
         # 2. Screenshot triggers in _inbox/:
         # (a) Apple:ImageCaptureType == 1 + paired CID in _needs_date/ & paired RAW
