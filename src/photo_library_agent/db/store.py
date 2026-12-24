@@ -119,7 +119,13 @@ class LibraryDB:
             self._tx_depth -= 1
             if is_outer:
                 if connection.in_transaction:
-                    connection.execute("COMMIT;")
+                    try:
+                        connection.execute("COMMIT;")
+                    except BaseException:
+                        if connection.in_transaction:
+                            with contextlib.suppress(sqlite3.Error):
+                                connection.execute("ROLLBACK;")
+                        raise
             else:
                 if connection.in_transaction:
                     connection.execute(f"RELEASE SAVEPOINT {sp_name};")
@@ -246,6 +252,13 @@ class LibraryDB:
 
     def list_archive_items(self) -> list[ArchiveItemRecord]:
         rows = self.conn.execute("SELECT * FROM archive_items ORDER BY path").fetchall()
+        return [_row_to_archive_item(row) for row in rows]
+
+    def list_approx_archive_items(self) -> list[ArchiveItemRecord]:
+        rows = self.conn.execute(
+            "SELECT * FROM archive_items "
+            "WHERE date_precision IN ('month_approx', 'year_approx') ORDER BY path"
+        ).fetchall()
         return [_row_to_archive_item(row) for row in rows]
 
     def delete_archive_items_by_paths(self, paths: Sequence[str]) -> int:

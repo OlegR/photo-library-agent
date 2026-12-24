@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -10,6 +13,7 @@ import pytest
 
 from photo_library_agent.config import RuntimeConfig
 from photo_library_agent.contracts import (
+    CleanupAction,
     DryRunPlan,
     PlannedAction,
     ScopedFileSnapshot,
@@ -243,7 +247,7 @@ def test_needs_date_reentry_and_symlink_and_forged_plan_protection(tmp_path: Pat
         plan = _make_plan(
             cfg=cfg,
             db=db,
-            inbox_file=nd_file,
+            inbox_file=cfg.inbox_dir / "pending.jpg",
             target_file=dst,
             mode="NEEDS_DATE_REENTRY",
             needs_date_files=[nd_file],
@@ -257,10 +261,102 @@ def test_needs_date_reentry_and_symlink_and_forged_plan_protection(tmp_path: Pat
         forged_plan = _make_plan(
             cfg=cfg,
             db=db,
-            inbox_file=nd_file,
+            inbox_file=cfg.inbox_dir / "pending.jpg",
             target_file=tmp_path / "outside.jpg",
             mode="NEEDS_DATE_REENTRY",
             needs_date_files=[nd_file],
         )
         with pytest.raises(PolicyError, match="sandbox"):
             guard.verify_and_lock_plan(db, forged_plan.plan_token)
+
+        # SEC-002: Tampered DB dry_run_plans JSON (forged token, cleanup, ARCHIVE current_path)
+        good_f = cfg.inbox_dir / "good.jpg"
+        good_f.write_bytes(b"ok")
+        tamper_plan = _make_plan(
+            cfg=cfg, db=db, inbox_file=good_f, target_file=cfg.archive_root / "2026" / "good.jpg"
+        )
+        payload = json.loads(tamper_plan.model_dump_json())
+        payload["plan_token"] = "wrong-token"
+        with db.transaction():
+            db.conn.execute(
+                "UPDATE dry_run_plans SET plan_payload_json = ? WHERE plan_token = ?",
+                (json.dumps(payload), tamper_plan.plan_token),
+            )
+        with pytest.raises(PolicyError, match="Tampered DryRunPlan payload headers"):
+            guard.verify_and_lock_plan(db, tamper_plan.plan_token)
+
+        p_clean = _make_plan(
+            cfg=cfg, db=db, inbox_file=good_f, target_file=cfg.archive_root / "2026" / "g2.jpg"
+        )
+        p_clean.cleanup_actions.append(CleanupAction(path=str(good_f)))
+        with db.transaction():
+            db.conn.execute(
+                "UPDATE dry_run_plans SET plan_payload_json = ? WHERE plan_token = ?",
+                (p_clean.model_dump_json(), p_clean.plan_token),
+            )
+        with pytest.raises(PolicyError, match="cleanup action"):
+            guard.verify_and_lock_plan(db, p_clean.plan_token)
+
+        p_cur = _make_plan(
+            cfg=cfg, db=db, inbox_file=good_f, target_file=cfg.archive_root / "2026" / "g3.jpg"
+        )
+        cur_payload = json.loads(p_cur.model_dump_json())
+        cur_payload["archive_actions"][0]["current_path"] = str(cfg.archive_root / "stolen.jpg")
+        with db.transaction():
+            db.conn.execute(
+                "UPDATE dry_run_plans SET plan_payload_json = ? WHERE plan_token = ?",
+                (json.dumps(cur_payload), p_cur.plan_token),
+            )
+        with pytest.raises(PolicyError, match="sandbox"):
+            guard.verify_and_lock_plan(db, p_cur.plan_token)
+
+
+def test_sec003_symlink_subdir_and_sec004_privacy_check_cyrillic_and_windows_paths(
+    tmp_path: Path,
+) -> None:
+    # SEC-003: symlinked _inbox subdir fails GuardrailsPolicy validation
+    cfg = RuntimeConfig(
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        data_dir=tmp_path / "data",
+    )
+    (tmp_path / "escape_dir").mkdir()
+    cfg.staging_root.mkdir(parents=True)
+    cfg.inbox_dir.symlink_to(tmp_path / "escape_dir")
+    with pytest.raises(PolicyError, match="symlink"):
+        GuardrailsPolicy(cfg)
+
+    # SEC-004: privacy_check.py handles non-ASCII Cyrillic paths (-z) and Windows C:\Users\ paths
+    repo_root = Path(__file__).resolve().parents[2]
+    script = repo_root / "scripts" / "privacy_check.py"
+    fake_repo = tmp_path / "fake_repo"
+    fake_repo.mkdir()
+    subprocess.run(["git", "init"], cwd=fake_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=fake_repo,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=fake_repo,
+        check=True,
+        capture_output=True,
+    )
+    win_doc = fake_repo / "01 Січень_note.md"
+    win_doc.write_text("Leaked path: C:\\Users\\Alice\\Photos\\x.jpg\n", encoding="utf-8")
+    cyr_media = fake_repo / "01 Січень" / "фото.jpg"
+    cyr_media.parent.mkdir(parents=True)
+    cyr_media.write_bytes(b"fake-jpg")
+    subprocess.run(["git", "add", "."], cwd=fake_repo, check=True, capture_output=True)
+
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=fake_repo,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "local_user_path" in proc.stderr
+    assert "01 Січень/фото.jpg" in proc.stderr
