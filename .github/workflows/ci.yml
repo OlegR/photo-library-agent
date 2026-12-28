@@ -78,14 +78,7 @@ jobs:
           rm -f "$MNT/tmp/CaseProbe.txt"
 
           TMPDIR="$MNT/tmp" uv run pytest -q --basetemp="$MNT/tmp/pytest" \
-            tests/unit/test_staging_collisions.py \
-            tests/unit/test_magic_bytes_and_xmp.py \
-            tests/integration/test_dates_anomalies_tz.py \
-            tests/integration/test_atomic_fs_and_crash_reconcile.py \
-            tests/integration/test_m11_screenshots_companions.py \
-            tests/integration/test_archive_indexer.py \
-            tests/integration/test_m12_cr001_cr002_ux.py \
-            tests/integration/test_m12_intelligence_pipeline.py
+            --ignore=tests/integration/test_nfr1_scale.py
 
       - name: Run repository privacy & artifact check
         run: python3 scripts/privacy_check.py
