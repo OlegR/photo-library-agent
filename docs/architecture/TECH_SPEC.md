@@ -77,8 +77,9 @@ photo-library-agent/
 ├── pyproject.toml                     # uv project config, requires-python >= 3.12, ruff, mypy, pytest
 ├── uv.lock
 ├── .github/workflows/
-│   ├── privacy-guard.yml              # Active CI: gitleaks full-history + scripts/privacy_check.py
-│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-15 (exiftool + ffmpeg/ffprobe installed)
+│   ├── privacy-guard.yml              # Active PR/push CI: gitleaks full-history + scripts/privacy_check.py
+│   ├── ci.yml                         # Fast PR/push gate: ubuntu-latest (exiftool + ffmpeg + ext4 casefold APFS-parity)
+│   └── macos-ci.yml                   # Non-blocking macos-15 check (workflow_dispatch + nightly schedule + release tags)
 ├── .githooks/
 │   ├── pre-commit                     # Local hook: scripts/privacy_check.py --staged
 │   └── pre-push                       # Local hook: full scripts/privacy_check.py (+ local gitleaks if installed)
@@ -601,7 +602,8 @@ Exposed to local LLM orchestrator strictly via `PhotoLibraryCore`:
 Because `photo-library-agent` is a **Public** GitHub repository:
 1. **Zero Personal Artifacts Rule:** `.gitignore` ignores `sandbox/`, `photo_sandbox/`, `*.db`/`*.db-wal`/`*.db-shm`/`*.db-journal`/`*.sqlite*`, `.agent.lock`, `.tmp_staging/`, `.__agent_*.partial`, `.env*`, and all 18 media extensions + `.xmp`/`.aae` (lowercase & uppercase). Automated `tests/` generate all test images/metadata/sidecars programmatically in `tmp_path` (`tests/fixtures/` holds Python factories only, zero binary photos).
 2. **Code DoD per PR:** `ruff format --check` + `ruff check` + `mypy --strict` + `pytest` + security/hygiene scan (verify no tracked media/db/secret tokens).
-3. **GitHub Actions CI (`.github/workflows/ci.yml`):**
-   - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version), and `ffmpeg` (`ffmpeg`/`ffprobe`); logs `exiftool -ver` and `ffmpeg -version`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
-   - **Job 2 (`macos-ci` on `macos-15`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline), and `ffmpeg` (`ffmpeg`/`ffprobe`); logs `exiftool -ver` and `ffmpeg -version`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool`, and `ffmpeg` integration).
+3. **GitHub Actions CI & Local M1 Gate (`.github/workflows/ci.yml`, `macos-ci.yml`, `scripts/local_verify.sh`):**
+   - **PR/Push Gate (`linux-ci` on `ubuntu-latest` in `ci.yml`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version), `ffmpeg` (`ffmpeg`/`ffprobe`), and `e2fsprogs`; logs `exiftool -ver` and `ffmpeg -version`; runs `ruff`, `mypy --strict`, full `pytest` suite, **kernel-level case-insensitive APFS-parity tests on loopback `ext4 -O casefold` (`chattr +F`)**, and tracked-file privacy/secret guard check.
+   - **Non-Blocking macOS CI (`macos-ci` on `macos-15` in `macos-ci.yml`):** Runs on `workflow_dispatch`, off-peak nightly `schedule`, and `v*` release tags (decoupled from PR/main blocking due to GitHub hosted macOS ARM64 queue capacity timeouts); installs `uv`, `exiftool` (`>= 13.59`), and `ffmpeg` via Homebrew and runs full `pytest` + `privacy_check.py`.
+   - **Authoritative Local M1 Verification Gate (`./scripts/local_verify.sh`):** Runs natively on Apple Silicon macOS (`APFS`, Unicode NFD/NFC Ukrainian month names `01 Січень`..`12 Грудень`, `fcntl.flock`, `pillow-heif`, `exiftool`, `ffmpeg`) before PR/release merge.
    - **M1.2 Runtime Configuration Envvars:** `PLA_VLM_URL` (default `http://127.0.0.1:11434`, strict loopback-only), `PLA_VLM_MODEL` (provisional default `qwen3-vl:2b`, pending `EVALS.md §4.3`), `PLA_VLM_ENABLED` (default enabled), and `RuntimeConfig.vlm_timeout_sec` (`30.0s`).

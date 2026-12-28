@@ -1,0 +1,48 @@
+name: macOS CI (On-Demand / Nightly / Release)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 3 * * *"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-ci:
+    name: macOS CI (APFS, ExifTool, FFmpeg, Pytest)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Ensure ExifTool & FFmpeg are installed
+        run: |
+          command -v exiftool >/dev/null || brew install exiftool
+          command -v ffmpeg >/dev/null || brew install ffmpeg
+          exiftool -ver
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and sync dependencies
+        run: |
+          uv python install
+          uv sync --locked
+
+      - name: Run full test suite on macOS APFS (pytest)
+        run: uv run pytest -q
+
+      - name: Run repository privacy & artifact check
+        run: python3 scripts/privacy_check.py
