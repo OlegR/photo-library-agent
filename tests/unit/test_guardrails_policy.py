@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import socket
 import subprocess
 import sys
 import uuid
@@ -11,16 +13,20 @@ from pathlib import Path
 
 import pytest
 
-from photo_library_agent.config import RuntimeConfig
+from photo_library_agent.config import RuntimeConfig, resolve_loopback_http_target
 from photo_library_agent.contracts import (
     CleanupAction,
     DryRunPlan,
     PlannedAction,
+    PreferenceRecord,
     ScopedFileSnapshot,
     normalize_nfc_casefold,
 )
+from photo_library_agent.core import PhotoLibraryCore
 from photo_library_agent.db import LibraryDB
 from photo_library_agent.guardrails import (
+    CLAMP_BOUNDS,
+    DEFAULT_PREFERENCES,
     GuardrailsPolicy,
     LockBusyError,
     PlanStaleError,
@@ -361,3 +367,148 @@ def test_sec003_symlink_subdir_and_sec004_privacy_check_cyrillic_and_windows_pat
     assert proc.returncode == 1
     assert "local_user_path" in proc.stderr
     assert "01 Січень/фото.jpg" in proc.stderr
+
+
+def test_preference_clamps_validation_and_corrupted_db_recovery(tmp_path: Path) -> None:
+    cfg = RuntimeConfig(
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        data_dir=tmp_path / "data",
+        vlm_enabled=False,
+    )
+    cfg.archive_root.mkdir()
+    cfg.staging_root.mkdir()
+
+    # Exact bounds pass write validation; out-of-bounds/NaN/bool/unknown keys fail fast.
+    for key, (lo, hi) in CLAMP_BOUNDS.items():
+        assert GuardrailsPolicy.validate_preference_write(key, lo) == (key, lo)
+        assert GuardrailsPolicy.validate_preference_write(key, hi) == (key, hi)
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy.validate_preference_write(key, lo - 0.01)
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy.validate_preference_write(key, hi + 0.01)
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy.validate_preference_write(key, math.nan)
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy.validate_preference_write(key, True)  # type: ignore[arg-type]
+
+    with pytest.raises(PolicyError):
+        GuardrailsPolicy.validate_preference_write("unknown_threshold", 0.5)
+
+    # Corrupted SQLite preference_memory rows are defensively clamped by Guardrails & core.
+    with LibraryDB(cfg.db_path) as db, db.transaction() as conn:
+        conn.executemany(
+            "INSERT INTO preference_memory (key, value, updated_at, updated_by) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                ("blur_laplacian_threshold", 9999.0, "2026-12-01T00:00:00Z", "cli"),
+                ("exposure_clip_ratio", 0.01, "2026-12-01T00:00:00Z", "cli"),
+                (
+                    "variant_similarity_threshold",
+                    0.99,
+                    "2026-12-01T00:00:00Z",
+                    "agent_confirmed",
+                ),
+                ("burst_similarity_threshold", float("inf"), "2026-12-01T00:00:00Z", "cli"),
+            ],
+        )
+    with PhotoLibraryCore(cfg) as core:
+        snap = core.get_preferences()
+        assert snap.blur_laplacian_threshold == 250.0
+        assert snap.exposure_clip_ratio == 0.70
+        assert snap.variant_similarity_threshold == 0.96
+        assert snap.burst_similarity_threshold == DEFAULT_PREFERENCES["burst_similarity_threshold"]
+
+    resolved_nan = GuardrailsPolicy.resolve_preference_snapshot(
+        [
+            PreferenceRecord(key="blur_laplacian_threshold", value=math.nan, updated_by="cli"),
+            PreferenceRecord(key="exposure_clip_ratio", value=0.91, updated_by="agent_confirmed"),
+        ]
+    )
+    assert resolved_nan.blur_laplacian_threshold == DEFAULT_PREFERENCES["blur_laplacian_threshold"]
+    assert resolved_nan.exposure_clip_ratio == pytest.approx(0.91)
+
+
+def test_loopback_vlm_url_allowlist_and_dns_rebinding_protection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert GuardrailsPolicy.validate_loopback_vlm_url("http://127.0.0.1:11434/") == (
+        "http://127.0.0.1:11434"
+    )
+    assert GuardrailsPolicy.validate_loopback_vlm_url("http://[::1]:11434/") == "http://[::1]:11434"
+    assert GuardrailsPolicy.validate_loopback_vlm_url("http://localhost:11434").startswith(
+        "http://localhost:11434"
+    )
+
+    for bad_url in (
+        "",
+        "https://127.0.0.1:11434",
+        "http://0.0.0.0:11434",
+        "http://192.0.2.25:11434",
+        "http://user:pass@127.0.0.1:11434",
+        "http://127.0.0.1:11434?x=1",
+        "http://ollama.example.com:11434",
+    ):
+        with pytest.raises(PolicyError):
+            GuardrailsPolicy.validate_loopback_vlm_url(bad_url)
+        with pytest.raises(PolicyError):
+            RuntimeConfig(
+                archive_root=tmp_path / "arc",
+                staging_root=tmp_path / "stg",
+                data_dir=tmp_path / "dat",
+                vlm_base_url=bad_url,
+            )
+
+    # DNS resolution returning external IP for localhost fails closed.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.9", 11434))],
+    )
+    with pytest.raises(PolicyError, match="non-loopback"):
+        GuardrailsPolicy.validate_loopback_vlm_url("http://localhost:11434")
+
+    # Pinned literal loopback resolution removes dual getaddrinfo DNS rebinding TOCTOU (SEC-004).
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 11434))],
+    )
+    connect_base, host_hdr = resolve_loopback_http_target("http://localhost:11434")
+    assert connect_base == "http://127.0.0.1:11434"
+    assert host_hdr == "localhost:11434"
+
+    # Legacy SQLite DB without CHECK constraints tampering keys/types must not crash core.
+    tamper_db = tmp_path / "tampered.db"
+    with LibraryDB(tamper_db) as tdb, tdb.transaction() as conn:
+        conn.execute("DROP TABLE preference_memory")
+        conn.execute(
+            "CREATE TABLE preference_memory ("
+            "key TEXT PRIMARY KEY, value REAL NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO preference_memory VALUES (?, ?, ?, ?)",
+            ("evil_unknown_key", 12.0, "2026-12-01T00:00:00Z", "hacker"),
+        )
+        conn.execute(
+            "INSERT INTO preference_memory VALUES (?, ?, ?, ?)",
+            ("blur_laplacian_threshold", "not_a_number", "2026-12-01T00:00:00Z", "cli"),
+        )
+        conn.execute(
+            "INSERT INTO preference_memory VALUES (?, ?, ?, ?)",
+            ("exposure_clip_ratio", 0.92, "2026-12-01T00:00:00Z", "unknown_actor"),
+        )
+    tamper_cfg = RuntimeConfig(
+        archive_root=tmp_path / "arc_t",
+        staging_root=tmp_path / "stg_t",
+        data_dir=tmp_path / "dat_t",
+        vlm_enabled=False,
+    )
+    tamper_cfg.archive_root.mkdir()
+    tamper_cfg.staging_root.mkdir()
+    tamper_cfg.data_dir.mkdir()
+    tamper_db.replace(tamper_cfg.db_path)
+    with PhotoLibraryCore(tamper_cfg) as core:
+        prefs = core.get_preferences()
+        assert prefs.blur_laplacian_threshold == DEFAULT_PREFERENCES["blur_laplacian_threshold"]
+        assert prefs.exposure_clip_ratio == pytest.approx(0.92)

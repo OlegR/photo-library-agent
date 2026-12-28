@@ -62,5 +62,5 @@ Constraints:
 
 ## 4. Consequences
 
-- **Unconditional Loopback Guardrail (`DEC-001`, `NFR-2`):** `GuardrailsPolicy` validates unconditionally (with **zero** override flag) that `VLM_BASE_URL` uses hostname in `{"127.0.0.1", "localhost", "::1"}`, resolves strictly to `ipaddress.is_loopback`, and disables HTTP redirects on the client (`follow_redirects=False`), failing fast with `PolicyError` otherwise.
+- **Unconditional Loopback Guardrail (`DEC-001`, `NFR-2`):** `GuardrailsPolicy` validates unconditionally (with **zero** override flag) that `PLA_VLM_URL` (`RuntimeConfig.vlm_base_url`) uses hostname in `{"127.0.0.1", "localhost", "::1"}`, resolves strictly to `ipaddress.is_loopback` (pinning resolved literal loopback IPs to prevent DNS-rebinding TOCTOU), bypasses ambient proxies (`ProxyHandler({})`), and disables HTTP redirects on the client (`follow_redirects=False`), failing fast with `PolicyError` otherwise.
 - **M1.1 Zero-VLM Isolation:** M1.1 installs zero AI runtime dependencies and requires zero Ollama daemon running; M1.2 plugs cleanly into Stage 3, 6c, 7, 7b, and the `Agent/Executor` via dependency injection.

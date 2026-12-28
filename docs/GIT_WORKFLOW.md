@@ -36,7 +36,7 @@ Examples:
 1. Create a branch from up-to-date `main`.
 2. Make focused changes; keep specs (`docs/`) in sync with behavior changes.
 3. **Autonomous Agent Git Actions:** Push the branch, open a Pull Request via `gh pr create` using `.github/pull_request_template.md`, and clean up obsolete merged branches.
-4. Verify checks (tests/linters when configured) and review the diff.
+4. Verify checks (`Linux CI` + `ext4 -O casefold` APFS-parity + `Privacy & Secret Guard` on GitHub PR, plus local macOS M1 `./scripts/local_verify.sh` before code/release PRs) and review the diff.
 5. **Merge Gate (`Squash and merge` → `main`):**
    - **During active coding / milestones:** Wait for stakeholder `"merge"` confirmation before running `gh pr merge --squash --delete-branch`.
    - **During phase handoff (`handoff-session`):** Automatically merge the completed phase PR into `main` (`gh pr merge --squash --delete-branch`) and fast-forward local `main` (`git checkout main && git pull`) so the next phase/conversation starts from clean `main`.

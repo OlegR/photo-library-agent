@@ -5,6 +5,8 @@ from __future__ import annotations
 import unicodedata
 from pathlib import Path
 
+import pytest
+
 from photo_library_agent.contracts import normalize_nfc_casefold
 from photo_library_agent.pipeline.naming import resolve_staging_path
 
@@ -56,3 +58,24 @@ def test_bound_xmp_collision_inheritance(tmp_path: Path) -> None:
     assert xmp1.name == "DSC_002.nef.xmp"
     assert parent2.name == "DSC_002__222222.nef"
     assert xmp2.name == "DSC_002__222222.nef.xmp"
+
+
+def test_staging_collision_real_case_insensitive_fs(tmp_path: Path) -> None:
+    """Verify collision resolver on kernel-level case-insensitive FS (APFS & ext4 -O casefold)."""
+    probe = tmp_path / "CaseProbe.txt"
+    probe.write_bytes(b"probe")
+    if not (tmp_path / "caseprobe.txt").exists():
+        pytest.skip("Host filesystem is case-sensitive; covered on APFS & Linux casefold CI step.")
+
+    dest = tmp_path / "_review" / "duplicates"
+    dest.mkdir(parents=True)
+    existing = dest / "Фото_APFS.JPG"
+    existing.write_bytes(b"original-content")
+
+    reserved: set[str] = set()
+    sha_new = "cafebabe" + "0" * 56
+    candidate = resolve_staging_path(dest, "фото_apfs.jpg", sha_new, reserved)
+    assert candidate.name == "фото_apfs__cafeba.jpg"
+    candidate.write_bytes(b"new-content")
+    assert existing.read_bytes() == b"original-content"
+    assert candidate.read_bytes() == b"new-content"

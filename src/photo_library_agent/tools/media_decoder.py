@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import hashlib
 import io
@@ -102,6 +103,24 @@ class DecodedPhashInfo:
     perceptual_hash_u64: int
     width: int
     height: int
+
+
+@dataclass(frozen=True, slots=True)
+class QualityMetrics:
+    """Deterministic Stage 7 blur and exposure metrics on upright pixels (ADR-004)."""
+
+    blur_laplacian_score: float
+    exposure_clip_ratio: float
+    dark_ratio: float
+    bright_ratio: float
+    width: int
+    height: int
+
+
+MAX_QUALITY_EDGE_PX = 1024
+MAX_VLM_DEFAULT_EDGE_PX = 768
+MAX_VLM_CLUTTER_EDGE_PX = 1024
+MIN_RAW_PREVIEW_QUALITY_EDGE_PX = 1024
 
 
 def uint64_to_int64(value: int) -> int:
@@ -307,8 +326,17 @@ def compute_phash_from_bytes(data: bytes, source_label: str | Path = "<bytes>") 
         ) from exc
 
 
-def _extract_rawpy_thumb(raw_path: Path, *, max_px: int) -> tuple[DecodedPhashInfo | None, bool]:
-    """Try LibRaw embedded thumbnail extraction. Returns (info_or_none, format_unsupported)."""
+def _decode_bytes_to_upright_rgb(data: bytes, source_label: str | Path = "<bytes>") -> Image.Image:
+    max_px = Image.MAX_IMAGE_PIXELS or MAX_IMAGE_PIXELS_CAP
+    try:
+        with io.BytesIO(data) as bio:
+            return _decode_stream_to_upright_rgb(bio, source_label, max_px=max_px)
+    except (*_CATCHABLE_IMAGE_ERRORS, OSError) as exc:
+        raise CorruptedImageError(f"Corrupted image payload {source_label}: {exc}") from exc
+
+
+def _extract_rawpy_thumb_rgb(raw_path: Path, *, max_px: int) -> tuple[Image.Image | None, bool]:
+    """Extract LibRaw embedded thumbnail as upright RGB Image without Bayer demosaic."""
     try:
         with rawpy.imread(str(raw_path)) as raw:
             thumb = raw.extract_thumb()
@@ -320,39 +348,21 @@ def _extract_rawpy_thumb(raw_path: Path, *, max_px: int) -> tuple[DecodedPhashIn
         raise CorruptedImageError(f"Corrupted RAW container {raw_path}: {exc}") from exc
 
     if thumb.format == rawpy.ThumbFormat.JPEG:
-        return compute_phash_from_bytes(bytes(thumb.data), raw_path), False
+        return _decode_bytes_to_upright_rgb(bytes(thumb.data), raw_path), False
     if thumb.format == rawpy.ThumbFormat.BITMAP:
         arr = np.asarray(thumb.data)
         if arr.ndim != 3 or arr.shape[2] < 3:
             raise CorruptedImageError(f"Unsupported RAW bitmap thumbnail shape for {raw_path}")
         if arr.shape[0] * arr.shape[1] > max_px:
             raise CorruptedImageError(f"RAW bitmap thumbnail exceeds MAX_IMAGE_PIXELS: {raw_path}")
-        rgb_img = Image.fromarray(np.asarray(arr[:, :, :3], dtype=np.uint8), mode="RGB")
-        try:
-            w, h = rgb_img.size
-            return (
-                DecodedPhashInfo(
-                    perceptual_hash_u64=_compute_phash_from_rgb_image(rgb_img),
-                    width=w,
-                    height=h,
-                ),
-                False,
-            )
-        finally:
-            with suppress(Exception):
-                rgb_img.close()
+        return Image.fromarray(np.asarray(arr[:, :, :3], dtype=np.uint8), mode="RGB"), False
     raise CorruptedImageError(f"Unsupported RAW thumbnail format {thumb.format} in {raw_path}")
 
 
-def extract_raw_preview_and_phash(
+def extract_raw_preview_rgb_image(
     raw_path: Path, *, exiftool: ExifToolBatchAdapter | None = None
-) -> DecodedPhashInfo | None:
-    """Extract embedded RAW JPEG/bitmap preview and compute pHash without Bayer demosaic.
-
-    Returns ``None`` strictly when the RAW file is valid and has no embedded preview (DEC-049).
-    Raises ``CorruptedImageError`` when the RAW file or embedded preview payload is corrupt, and
-    propagates ``VolumeIOError`` on underlying filesystem/device I/O failure.
-    """
+) -> Image.Image | None:
+    """Extract upright RGB preview Image for RAW without demosaic (None if preview absent)."""
     try:
         lst = raw_path.lstat()
     except OSError as exc:
@@ -373,12 +383,185 @@ def extract_raw_preview_and_phash(
         except ExifToolCorruptedFileError as exc:
             raise CorruptedImageError(str(exc)) from exc
         if preview_bytes is not None:
-            return compute_phash_from_bytes(preview_bytes, raw_path)
-        info, _unsupported = _extract_rawpy_thumb(raw_path, max_px=max_px)
-        return info
+            return _decode_bytes_to_upright_rgb(preview_bytes, raw_path)
+        rgb_img, _unsupported = _extract_rawpy_thumb_rgb(raw_path, max_px=max_px)
+        return rgb_img
     finally:
         if owns_adapter:
             adapter.close()
+
+
+def extract_raw_preview_and_phash(
+    raw_path: Path, *, exiftool: ExifToolBatchAdapter | None = None
+) -> DecodedPhashInfo | None:
+    """Extract embedded RAW JPEG/bitmap preview and compute pHash without Bayer demosaic.
+
+    Returns ``None`` strictly when the RAW file is valid and has no embedded preview (DEC-049).
+    Raises ``CorruptedImageError`` when the RAW file or embedded preview payload is corrupt, and
+    propagates ``VolumeIOError`` on underlying filesystem/device I/O failure.
+    """
+    rgb_img = extract_raw_preview_rgb_image(raw_path, exiftool=exiftool)
+    if rgb_img is None:
+        return None
+    try:
+        w, h = rgb_img.size
+        return DecodedPhashInfo(
+            perceptual_hash_u64=_compute_phash_from_rgb_image(rgb_img),
+            width=w,
+            height=h,
+        )
+    finally:
+        with suppress(Exception):
+            rgb_img.close()
+
+
+def _downscale_rgb_only(rgb_img: Image.Image, max_edge_px: int) -> tuple[Image.Image, bool]:
+    """Return upright RGB image downscaled ONLY if max(w, h) > max_edge_px (never upscaled)."""
+    w, h = rgb_img.size
+    if max(w, h) <= max_edge_px:
+        return rgb_img, False
+    scale = float(max_edge_px) / float(max(w, h))
+    new_w = max(1, round(w * scale))
+    new_h = max(1, round(h * scale))
+    resized = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    return resized, True
+
+
+def compute_quality_metrics_from_rgb(rgb_img: Image.Image) -> QualityMetrics:
+    """Compute pinned ADR-004 blur_laplacian_score and exposure_clip_ratio from upright RGB."""
+    orig_w, orig_h = rgb_img.size
+    work_img, owns_work = _downscale_rgb_only(rgb_img, MAX_QUALITY_EDGE_PX)
+    try:
+        arr = np.asarray(work_img, dtype=np.float32)
+    finally:
+        if owns_work:
+            with suppress(Exception):
+                work_img.close()
+
+    # Exact Rec.601 luma in [0..255] float32 + rounded uint8 for dark/bright clipping (ADR-004).
+    gray_f32 = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+    padded = np.pad(gray_f32, pad_width=1, mode="reflect")
+    lap = (
+        padded[:-2, 1:-1]
+        + padded[2:, 1:-1]
+        + padded[1:-1, :-2]
+        + padded[1:-1, 2:]
+        - np.float32(4.0) * padded[1:-1, 1:-1]
+    )
+    h, w = gray_f32.shape
+    interior = lap[1:-1, 1:-1] if (h >= 3 and w >= 3) else lap
+    blur_score = float(np.var(interior, dtype=np.float64))
+
+    luma_u8 = np.rint(gray_f32).clip(0.0, 255.0).astype(np.uint8)
+    dark_ratio = float(np.mean(luma_u8 <= 10))
+    bright_ratio = float(np.mean(luma_u8 >= 245))
+    return QualityMetrics(
+        blur_laplacian_score=blur_score,
+        exposure_clip_ratio=max(dark_ratio, bright_ratio),
+        dark_ratio=dark_ratio,
+        bright_ratio=bright_ratio,
+        width=orig_w,
+        height=orig_h,
+    )
+
+
+def compute_quality_metrics(
+    path: Path,
+    *,
+    is_raw: bool = False,
+    exiftool: ExifToolBatchAdapter | None = None,
+) -> QualityMetrics | None:
+    """Compute Stage 7 quality metrics; returns None for RAW without >=1024px preview (DEC-049)."""
+    if is_raw:
+        rgb_img = extract_raw_preview_rgb_image(path, exiftool=exiftool)
+        if rgb_img is None:
+            return None
+        try:
+            if max(rgb_img.size) < MIN_RAW_PREVIEW_QUALITY_EDGE_PX:
+                return None
+            return compute_quality_metrics_from_rgb(rgb_img)
+        finally:
+            with suppress(Exception):
+                rgb_img.close()
+
+    def _decode_metrics(fh: BinaryIO, label: Path, max_px: int) -> QualityMetrics:
+        rgb_img = _decode_stream_to_upright_rgb(fh, label, max_px=max_px)
+        try:
+            return compute_quality_metrics_from_rgb(rgb_img)
+        finally:
+            with suppress(Exception):
+                rgb_img.close()
+
+    return _run_guarded_file_decode(path, _decode_metrics)
+
+
+def _encode_rgb_to_base64_jpeg(
+    rgb_img: Image.Image,
+    *,
+    max_edge_px: int = MAX_VLM_DEFAULT_EDGE_PX,
+    jpeg_quality: int = 85,
+) -> str:
+    work_img, owns_work = _downscale_rgb_only(rgb_img, max_edge_px)
+    try:
+        with io.BytesIO() as buf:
+            work_img.save(buf, format="JPEG", quality=jpeg_quality)
+            return base64.b64encode(buf.getvalue()).decode("ascii")
+    finally:
+        if owns_work:
+            with suppress(Exception):
+                work_img.close()
+
+
+def encode_image_for_vlm(
+    path: Path,
+    *,
+    is_raw: bool = False,
+    exiftool: ExifToolBatchAdapter | None = None,
+    max_edge_px: int = MAX_VLM_DEFAULT_EDGE_PX,
+    jpeg_quality: int = 85,
+) -> str | None:
+    """Decode upright image (or RAW preview), downscale <= max_edge_px, return base64 JPEG."""
+    if is_raw:
+        rgb_img = extract_raw_preview_rgb_image(path, exiftool=exiftool)
+        if rgb_img is None:
+            return None
+        try:
+            return _encode_rgb_to_base64_jpeg(
+                rgb_img, max_edge_px=max_edge_px, jpeg_quality=jpeg_quality
+            )
+        finally:
+            with suppress(Exception):
+                rgb_img.close()
+
+    def _decode_and_encode(fh: BinaryIO, label: Path, max_px: int) -> str:
+        rgb_img = _decode_stream_to_upright_rgb(fh, label, max_px=max_px)
+        try:
+            return _encode_rgb_to_base64_jpeg(
+                rgb_img, max_edge_px=max_edge_px, jpeg_quality=jpeg_quality
+            )
+        finally:
+            with suppress(Exception):
+                rgb_img.close()
+
+    return _run_guarded_file_decode(path, _decode_and_encode)
+
+
+def encode_jpeg_bytes_for_vlm(
+    data: bytes,
+    *,
+    source_label: str | Path = "<bytes>",
+    max_edge_px: int = MAX_VLM_DEFAULT_EDGE_PX,
+    jpeg_quality: int = 85,
+) -> str:
+    """Encode in-memory JPEG/image bytes into bounded <= max_edge_px base64 JPEG for VLM."""
+    rgb_img = _decode_bytes_to_upright_rgb(data, source_label)
+    try:
+        return _encode_rgb_to_base64_jpeg(
+            rgb_img, max_edge_px=max_edge_px, jpeg_quality=jpeg_quality
+        )
+    finally:
+        with suppress(Exception):
+            rgb_img.close()
 
 
 def iter_hamming_similarity_chunks(

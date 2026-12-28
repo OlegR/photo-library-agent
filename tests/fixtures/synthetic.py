@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import struct
 import subprocess
@@ -9,6 +10,7 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
 
 from photo_library_agent.config import RuntimeConfig
@@ -16,7 +18,34 @@ from photo_library_agent.config import RuntimeConfig
 _MAC_EPOCH_UTC = datetime(1904, 1, 1, 0, 0, 0, tzinfo=UTC)
 
 
-def make_workspace_config(tmp_path: Path, *, batch_tz: str | None = "+02:00") -> RuntimeConfig:
+def _synthetic_image(
+    size: tuple[int, int],
+    color: tuple[int, int, int] | tuple[int, int, int, int],
+    *,
+    mode: str = "RGB",
+    textured: bool = True,
+) -> Image.Image:
+    """Create deterministic textured RGB image keyed by (size, color) for M1.1/M1.2 parity."""
+    is_opaque_rgb = mode == "RGB" and not (len(color) == 4 and color[3] < 255)
+    if not is_opaque_rgb or color[:3] == (0, 0, 0) or not textured:
+        return Image.new(mode, size, color)  # type: ignore[arg-type]
+
+    w, h = size
+    seed_bytes = hashlib.blake2b(
+        f"{w}x{h}:{color[0]},{color[1]},{color[2]}".encode("ascii"), digest_size=8
+    ).digest()
+    rng = np.random.default_rng(int.from_bytes(seed_bytes, "big"))
+    base = np.array(color[:3], dtype=np.int16).reshape((1, 1, 3))
+    yy, xx = np.indices((h, w))
+    checker = (((yy + xx) % 2) * 2 - 1) * 44
+    noise = rng.integers(-55, 56, size=(h, w, 3), dtype=np.int16)
+    arr = np.clip(base + checker[:, :, None] + noise, 16, 239).astype(np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def make_workspace_config(
+    tmp_path: Path, *, batch_tz: str | None = "+02:00", vlm_enabled: bool = False
+) -> RuntimeConfig:
     """Create isolated archive, staging, and data directories inside tmp_path."""
     archive = tmp_path / "archive"
     staging = tmp_path / "staging"
@@ -31,6 +60,7 @@ def make_workspace_config(tmp_path: Path, *, batch_tz: str | None = "+02:00") ->
         staging_root=staging,
         data_dir=data,
         batch_tz=batch_tz,
+        vlm_enabled=vlm_enabled,
     )
 
 
@@ -90,7 +120,7 @@ def write_synthetic_jpeg(
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     exif_bytes = _exif_bytes_with_apple(apple_content_id, apple_capture_type)
-    img = Image.new("RGB", size, color)
+    img = _synthetic_image(size, color)
     if exif_bytes is not None:
         img.save(path, format="JPEG", exif=exif_bytes)
     else:
@@ -108,7 +138,7 @@ def write_synthetic_png(
     tags: Mapping[str, str] | None = None,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new(mode, size, color).save(path, format="PNG")
+    _synthetic_image(size, color, mode=mode).save(path, format="PNG")
     if tags:
         seed_exif_tags(path, tags)
     return path
@@ -121,7 +151,7 @@ def write_synthetic_tiff(
     tags: Mapping[str, str] | None = None,
 ) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", size, color).save(path, format="TIFF")
+    _synthetic_image(size, color).save(path, format="TIFF")
     if tags:
         seed_exif_tags(path, tags)
     return path
@@ -141,7 +171,7 @@ def write_synthetic_dng(
     raw_preview = preview_bytes
     if raw_preview is None and preview_size is not None:
         buf = io.BytesIO()
-        Image.new("RGB", preview_size, preview_color).save(buf, format="JPEG")
+        _synthetic_image(preview_size, preview_color).save(buf, format="JPEG")
         raw_preview = buf.getvalue()
 
     if raw_preview is None:
@@ -225,7 +255,7 @@ def write_synthetic_heic(
     pillow_heif.register_heif_opener()
     path.parent.mkdir(parents=True, exist_ok=True)
     exif_bytes = _exif_bytes_with_apple(apple_content_id, apple_capture_type)
-    img = Image.new("RGB", size, color)
+    img = _synthetic_image(size, color)
     if exif_bytes is not None:
         img.save(path, format="HEIF", exif=exif_bytes)
     else:

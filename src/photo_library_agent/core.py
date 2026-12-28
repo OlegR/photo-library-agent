@@ -7,6 +7,7 @@ import re
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from photo_library_agent.contracts import (
     NeedsDateBatch,
     NeedsDateFilter,
     NeedsDateResolution,
+    PreferenceSnapshot,
     ProgressEvent,
     ReconcileReport,
     normalize_nfc,
@@ -61,6 +63,11 @@ from photo_library_agent.tools.media_decoder import (
     extract_raw_preview_and_phash,
     is_pixel_hash_supported,
     uint64_to_int64,
+)
+from photo_library_agent.tools.vlm_provider import (
+    LocalModelProvider,
+    OllamaModelAdapter,
+    VLMProviderError,
 )
 
 _INDEX_CHUNK_SIZE = 256
@@ -120,6 +127,7 @@ class PhotoLibraryCore:
         *,
         db: LibraryDB | None = None,
         exiftool: ExifToolBatchAdapter | None = None,
+        vlm_provider: LocalModelProvider | None = None,
     ) -> None:
         self.config = config
         self.guardrails = GuardrailsPolicy(config)
@@ -127,9 +135,27 @@ class PhotoLibraryCore:
         self._owns_exiftool = exiftool is None
         self.db = db or LibraryDB(config.db_path)
         self.exiftool = exiftool or ExifToolBatchAdapter()
+        if vlm_provider is not None:
+            self.vlm_provider: LocalModelProvider | None = vlm_provider
+        elif config.vlm_enabled:
+            self.vlm_provider = OllamaModelAdapter(
+                base_url=config.vlm_base_url,
+                model=config.vlm_model,
+                timeout_sec=config.vlm_timeout_sec,
+            )
+        else:
+            self.vlm_provider = None
         self.archive_fs = ReadOnlyArchiveFS(config.resolved_archive_root)
         self.reconciler = CrashReconcileService(config, self.db)
         self.tx_manager = StagingTxManager(config, self.db, self.exiftool)
+
+    def _unload_vlm_safely(self) -> None:
+        """Unload active Ollama model weights before heavy indexing/decoding (ADR-005)."""
+        if self.vlm_provider is None:
+            return
+        # Offline or stopped daemon must never block indexing or deterministic planning.
+        with suppress(VLMProviderError):
+            self.vlm_provider.unload_model()
 
     def __enter__(self) -> PhotoLibraryCore:
         self.db.connect()
@@ -182,6 +208,7 @@ class PhotoLibraryCore:
         """Run Crash-Reconcile First, then incrementally index <ARCHIVE_ROOT> read-only (UC-10)."""
         started = time.monotonic()
         with self.guardrails.acquire_flock():
+            self._unload_vlm_safely()
             self.reconciler.reconcile_all()
             now = utc_now_iso()
 
@@ -640,12 +667,7 @@ class PhotoLibraryCore:
         if batch_tz is None:
             return self.config
         parse_timezone_spec(batch_tz)
-        return RuntimeConfig(
-            archive_root=self.config.archive_root,
-            staging_root=self.config.staging_root,
-            data_dir=self.config.data_dir,
-            batch_tz=batch_tz,
-        )
+        return self.config.model_copy(update={"batch_tz": batch_tz})
 
     def plan_inbox_ingest(
         self,
@@ -661,6 +683,7 @@ class PhotoLibraryCore:
                 db=self.db,
                 guardrails=self.guardrails,
                 exiftool=self.exiftool,
+                vlm_provider=self.vlm_provider,
                 on_progress=on_progress,
             )
 
@@ -684,6 +707,10 @@ class PhotoLibraryCore:
             )
         return batch
 
+    def get_preferences(self) -> PreferenceSnapshot:
+        """Read resolved M1.2 preferences clamped safely inside Guardrails bounds (ADR-003)."""
+        return GuardrailsPolicy.resolve_preference_snapshot(self.db.list_preference_rows())
+
     def plan_needs_date_resolution(
         self,
         selection: NeedsDateFilter,
@@ -704,6 +731,7 @@ class PhotoLibraryCore:
                 exiftool=self.exiftool,
                 batch=batch,
                 resolution=resolution,
+                vlm_provider=self.vlm_provider,
                 on_progress=on_progress,
             )
 

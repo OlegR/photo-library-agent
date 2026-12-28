@@ -8,9 +8,12 @@ import os
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
+
+import numpy as np
 
 from photo_library_agent.contracts import (
     ApproxBucket,
@@ -41,6 +44,23 @@ _VALID_CHECKPOINT_MODES = frozenset({"PASSIVE", "FULL", "TRUNCATE"})
 def utc_now_iso() -> str:
     """Return current UTC ISO-8601 timestamp."""
     return datetime.now(UTC).isoformat()
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveComparisonTable:
+    """Compact typed NumPy projection of readable archive_items (ADR-004 100k RAM guard)."""
+
+    paths: list[str]
+    media_types: list[MediaType]
+    format_exts: list[str]
+    widths: list[int | None]
+    heights: list[int | None]
+    exif_makes: list[str | None]
+    exif_models: list[str | None]
+    date_precisions: list[DatePrecision]
+    resolved_timestamps: list[str | None]
+    phashes_u64: np.ndarray
+    has_phash: np.ndarray
 
 
 class LibraryDB:
@@ -256,6 +276,104 @@ class LibraryDB:
     def list_archive_items(self) -> list[ArchiveItemRecord]:
         rows = self.conn.execute("SELECT * FROM archive_items ORDER BY path").fetchall()
         return [_row_to_archive_item(row) for row in rows]
+
+    @staticmethod
+    def build_archive_comparison_table(
+        items: Sequence[ArchiveItemRecord],
+    ) -> ArchiveComparisonTable:
+        """Build compact typed NumPy projection from ArchiveItemRecord sequence (no extra SQL)."""
+        readable = [item for item in items if not item.is_unreadable]
+        n = len(readable)
+        paths: list[str] = []
+        media_types: list[MediaType] = []
+        format_exts: list[str] = []
+        widths: list[int | None] = []
+        heights: list[int | None] = []
+        exif_makes: list[str | None] = []
+        exif_models: list[str | None] = []
+        date_precisions: list[DatePrecision] = []
+        resolved_timestamps: list[str | None] = []
+        phashes_u64 = np.zeros(n, dtype=np.uint64)
+        has_phash = np.zeros(n, dtype=np.bool_)
+
+        for idx, item in enumerate(readable):
+            paths.append(item.path)
+            media_types.append(item.media_type)
+            format_exts.append(item.format_ext)
+            widths.append(item.width)
+            heights.append(item.height)
+            exif_makes.append(item.exif_make)
+            exif_models.append(item.exif_model)
+            date_precisions.append(item.date_precision)
+            resolved_timestamps.append(item.resolved_timestamp)
+            if item.perceptual_hash is not None:
+                phashes_u64[idx] = int(item.perceptual_hash) & 0xFFFFFFFFFFFFFFFF
+                has_phash[idx] = True
+
+        return ArchiveComparisonTable(
+            paths=paths,
+            media_types=media_types,
+            format_exts=format_exts,
+            widths=widths,
+            heights=heights,
+            exif_makes=exif_makes,
+            exif_models=exif_models,
+            date_precisions=date_precisions,
+            resolved_timestamps=resolved_timestamps,
+            phashes_u64=phashes_u64,
+            has_phash=has_phash,
+        )
+
+    def load_archive_comparison_table(self) -> ArchiveComparisonTable:
+        """Load compact readable archive projection + NumPy uint64 pHashes (ADR-004)."""
+        rows = self.conn.execute(
+            "SELECT path, media_type, format_ext, width, height, perceptual_hash, "
+            "exif_make, exif_model, date_precision, resolved_timestamp "
+            "FROM archive_items WHERE is_unreadable = 0 ORDER BY path"
+        ).fetchall()
+        n = len(rows)
+        paths: list[str] = []
+        media_types: list[MediaType] = []
+        format_exts: list[str] = []
+        widths: list[int | None] = []
+        heights: list[int | None] = []
+        exif_makes: list[str | None] = []
+        exif_models: list[str | None] = []
+        date_precisions: list[DatePrecision] = []
+        resolved_timestamps: list[str | None] = []
+        phashes_u64 = np.zeros(n, dtype=np.uint64)
+        has_phash = np.zeros(n, dtype=np.bool_)
+
+        for idx, row in enumerate(rows):
+            paths.append(str(row["path"]))
+            media_types.append(cast(MediaType, row["media_type"]))
+            format_exts.append(str(row["format_ext"]))
+            widths.append(int(row["width"]) if row["width"] is not None else None)
+            heights.append(int(row["height"]) if row["height"] is not None else None)
+            exif_makes.append(str(row["exif_make"]) if row["exif_make"] is not None else None)
+            exif_models.append(str(row["exif_model"]) if row["exif_model"] is not None else None)
+            date_precisions.append(cast(DatePrecision, row["date_precision"]))
+            resolved_timestamps.append(
+                str(row["resolved_timestamp"]) if row["resolved_timestamp"] is not None else None
+            )
+            ph = row["perceptual_hash"]
+            if ph is not None:
+                phashes_u64[idx] = int(ph) & 0xFFFFFFFFFFFFFFFF
+                has_phash[idx] = True
+
+        return ArchiveComparisonTable(
+            paths=paths,
+            media_types=media_types,
+            format_exts=format_exts,
+            widths=widths,
+            heights=heights,
+            exif_makes=exif_makes,
+            exif_models=exif_models,
+            date_precisions=date_precisions,
+            resolved_timestamps=resolved_timestamps,
+            phashes_u64=phashes_u64,
+            has_phash=has_phash,
+        )
 
     def list_approx_archive_items(self) -> list[ArchiveItemRecord]:
         rows = self.conn.execute(
@@ -637,19 +755,44 @@ class LibraryDB:
             return cur.rowcount
 
     def list_preference_rows(self) -> list[PreferenceRecord]:
-        """Return persisted preference_memory overrides ordered by key."""
+        """Return persisted preference_memory overrides ordered by key (corrupt-row resilient)."""
+        valid_keys = frozenset(
+            {
+                "blur_laplacian_threshold",
+                "exposure_clip_ratio",
+                "variant_similarity_threshold",
+                "burst_similarity_threshold",
+            }
+        )
+        valid_updaters = frozenset({"default", "cli", "agent_confirmed"})
         rows = self.conn.execute(
             "SELECT key, value, updated_at, updated_by FROM preference_memory ORDER BY key"
         ).fetchall()
-        return [
-            PreferenceRecord(
-                key=cast(PreferenceKey, row["key"]),
-                value=float(row["value"]),
-                updated_at=str(row["updated_at"]),
-                updated_by=cast(PreferenceUpdatedBy, row["updated_by"]),
+        out: list[PreferenceRecord] = []
+        for row in rows:
+            raw_key = str(row["key"])
+            if raw_key not in valid_keys:
+                continue
+            raw_val = row["value"]
+            if isinstance(raw_val, bool):
+                continue
+            try:
+                fval = float(raw_val)
+            except (TypeError, ValueError):
+                continue
+            raw_by = str(row["updated_by"])
+            updated_by: PreferenceUpdatedBy = (
+                cast(PreferenceUpdatedBy, raw_by) if raw_by in valid_updaters else "default"
             )
-            for row in rows
-        ]
+            out.append(
+                PreferenceRecord(
+                    key=cast(PreferenceKey, raw_key),
+                    value=fval,
+                    updated_at=str(row["updated_at"]),
+                    updated_by=updated_by,
+                )
+            )
+        return out
 
     def upsert_preference_row(
         self,

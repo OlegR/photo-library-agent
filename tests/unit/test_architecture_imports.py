@@ -169,17 +169,22 @@ def test_readonly_archive_fs_exposes_zero_mutating_methods() -> None:
             )
 
 
-def test_no_future_m12_stage_stubs_in_stage1() -> None:
-    """Verify Stage 1 only enables Stage 1 artifacts and blocks unbuilt Stage 2-4 stubs."""
+def test_no_future_m12_stage_stubs_in_stage2() -> None:
+    """Verify Stage 2 enables intelligence modules while blocking unbuilt Stage 3-4 stubs."""
     forbidden_paths = [
         PKG_ROOT / "agent",
-        PKG_ROOT / "tools" / "vlm_provider.py",
-        PKG_ROOT / "pipeline" / "stage6_variants_bursts.py",
-        PKG_ROOT / "pipeline" / "stage7_quality.py",
         REPO_ROOT / "scripts" / "run_evals.py",
     ]
     for path in forbidden_paths:
-        assert not path.exists(), f"Future M1.2 stage stub must not exist yet: {path}"
+        assert not path.exists(), f"Future M1.2 Stage 3-4 stub must not exist yet: {path}"
+
+    required_stage2 = [
+        PKG_ROOT / "tools" / "vlm_provider.py",
+        PKG_ROOT / "pipeline" / "stage6_variants_bursts.py",
+        PKG_ROOT / "pipeline" / "stage7_quality.py",
+    ]
+    for path in required_stage2:
+        assert path.exists(), f"Expected Stage 2 module missing: {path}"
 
     schema_text = (PKG_ROOT / "db" / "schema.py").read_text(encoding="utf-8")
     assert "preference_memory" in schema_text

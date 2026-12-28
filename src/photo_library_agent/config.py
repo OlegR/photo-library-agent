@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import ipaddress
+import math
 import os
 import re
+import socket
 import stat
 import sys
 import unicodedata
@@ -15,6 +18,7 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -38,6 +42,117 @@ _VOLUME_ERRNOS = frozenset(
 
 class WorkspaceNotConfiguredError(PolicyError):
     """Raised when no saved workspace profile or required CLI/env roots exist."""
+
+
+DEFAULT_VLM_BASE_URL = "http://127.0.0.1:11434"
+DEFAULT_VLM_MODEL = "qwen3-vl:2b"
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def validate_loopback_http_url(raw_url: str) -> str:
+    """Enforce strict loopback-only http:// endpoint with zero DNS rebinding (ADR-005)."""
+    candidate = raw_url.strip()
+    if not candidate:
+        raise PolicyError("VLM base URL cannot be empty.")
+    parsed = urlparse(candidate)
+    if parsed.scheme.lower() != "http":
+        raise PolicyError(
+            f"VLM endpoint must use plain loopback http:// (got scheme={parsed.scheme!r})."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise PolicyError("VLM endpoint must not include embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise PolicyError("VLM endpoint must not contain query parameters or URL fragments.")
+    hostname = parsed.hostname
+    if not hostname:
+        raise PolicyError(f"VLM endpoint missing hostname: {raw_url!r}")
+    host_norm = hostname.lower()
+    if host_norm not in _LOOPBACK_HOSTNAMES:
+        raise PolicyError(
+            "VLM endpoint must target local loopback (127.0.0.1, localhost, ::1); "
+            f"got {hostname!r}."
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise PolicyError(f"Invalid port in VLM endpoint {raw_url!r}: {exc}") from exc
+    if port is not None and (port < 1 or port > 65535):
+        raise PolicyError(f"VLM port out of range [1..65535]: {port}")
+
+    try:
+        addr = ipaddress.ip_address(host_norm)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host_norm, port or 11434, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise PolicyError(f"Unable to resolve loopback VLM host {host_norm!r}: {exc}") from exc
+        if not infos:
+            raise PolicyError(
+                f"No loopback addresses resolved for VLM host {host_norm!r}."
+            ) from None
+        for _family, _socktype, _proto, _canon, sockaddr in infos:
+            resolved_ip_raw = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_addr = ipaddress.ip_address(resolved_ip_raw)
+            except ValueError as exc:
+                raise PolicyError(
+                    f"Non-IP resolution {resolved_ip_raw!r} for VLM host {host_norm!r}."
+                ) from exc
+            if not resolved_addr.is_loopback:
+                raise PolicyError(
+                    f"VLM host {host_norm!r} resolved to non-loopback address {resolved_ip_raw!r}."
+                ) from None
+    else:
+        if not addr.is_loopback:
+            raise PolicyError(f"VLM IP {addr} is not a loopback address.")
+
+    host_fmt = f"[{host_norm}]" if ":" in host_norm else host_norm
+    port_part = f":{port}" if port is not None else ""
+    clean_path = parsed.path.rstrip("/")
+    return f"http://{host_fmt}{port_part}{clean_path}"
+
+
+def resolve_loopback_http_target(raw_url: str) -> tuple[str, str]:
+    """Validate raw_url and return (literal_loopback_base_url, host_header) without DNS TOCTOU."""
+    normalized = validate_loopback_http_url(raw_url)
+    parsed = urlparse(normalized)
+    assert parsed.hostname is not None
+    host_norm = parsed.hostname.lower()
+    port = parsed.port
+    port_part = f":{port}" if port is not None else ""
+    clean_path = parsed.path.rstrip("/")
+
+    try:
+        ipaddress.ip_address(host_norm)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host_norm, port or 11434, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise PolicyError(f"Unable to resolve loopback VLM host {host_norm!r}: {exc}") from exc
+        pinned_ip: str | None = None
+        for _family, _socktype, _proto, _canon, sockaddr in infos:
+            resolved_ip_raw = str(sockaddr[0]).split("%", 1)[0]
+            try:
+                resolved_addr = ipaddress.ip_address(resolved_ip_raw)
+            except ValueError as exc:
+                raise PolicyError(
+                    f"Non-IP resolution {resolved_ip_raw!r} for VLM host {host_norm!r}."
+                ) from exc
+            if not resolved_addr.is_loopback:
+                raise PolicyError(
+                    f"VLM host {host_norm!r} resolved to non-loopback address {resolved_ip_raw!r}."
+                ) from None
+            if pinned_ip is None:
+                pinned_ip = str(resolved_addr)
+        if pinned_ip is None:
+            raise PolicyError(
+                f"No loopback addresses resolved for VLM host {host_norm!r}."
+            ) from None
+        pinned_fmt = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+        return f"http://{pinned_fmt}{port_part}{clean_path}", f"{host_norm}{port_part}"
+
+    host_fmt = f"[{host_norm}]" if ":" in host_norm else host_norm
+    return normalized, f"{host_fmt}{port_part}"
 
 
 def parse_timezone_spec(tz_spec: str | None) -> tzinfo_type:
@@ -83,6 +198,10 @@ class RuntimeConfig(BaseModel):
     staging_root: Path
     data_dir: Path
     batch_tz: str | None = None
+    vlm_base_url: str = DEFAULT_VLM_BASE_URL
+    vlm_model: str = DEFAULT_VLM_MODEL
+    vlm_timeout_sec: float = 30.0
+    vlm_enabled: bool = True
 
     @field_validator("batch_tz")
     @classmethod
@@ -90,6 +209,27 @@ class RuntimeConfig(BaseModel):
         if value is not None:
             parse_timezone_spec(value)
         return value
+
+    @field_validator("vlm_base_url")
+    @classmethod
+    def _validate_vlm_base_url(cls, value: str) -> str:
+        return validate_loopback_http_url(value)
+
+    @field_validator("vlm_model")
+    @classmethod
+    def _validate_vlm_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise PolicyError("vlm_model cannot be empty.")
+        return cleaned
+
+    @field_validator("vlm_timeout_sec")
+    @classmethod
+    def _validate_vlm_timeout_sec(cls, value: float) -> float:
+        fval = float(value)
+        if not math.isfinite(fval) or fval <= 0:
+            raise PolicyError("vlm_timeout_sec must be a positive finite number.")
+        return fval
 
     @property
     def resolved_archive_root(self) -> Path:
@@ -558,11 +698,18 @@ def resolve_cli_workspace(
     assert_root_not_symlink_or_file(data_dir, "data_dir")
 
     try:
+        vlm_url = env_map.get("PLA_VLM_URL", "").strip() or DEFAULT_VLM_BASE_URL
+        vlm_model = env_map.get("PLA_VLM_MODEL", "").strip() or DEFAULT_VLM_MODEL
+        vlm_enabled_raw = env_map.get("PLA_VLM_ENABLED", "").strip().lower()
+        vlm_enabled = vlm_enabled_raw not in {"0", "false", "no", "off"}
         cfg = RuntimeConfig(
             archive_root=library_root,
             staging_root=incoming_root,
             data_dir=data_dir,
             batch_tz=effective_tz,
+            vlm_base_url=vlm_url,
+            vlm_model=vlm_model,
+            vlm_enabled=vlm_enabled,
         )
     except (ValueError, ValidationError) as exc:
         raise PolicyError(f"Invalid workspace configuration: {exc}") from exc

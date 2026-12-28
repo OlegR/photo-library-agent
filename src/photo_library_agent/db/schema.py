@@ -132,8 +132,13 @@ _JOURNAL_INDEX_DDLS = (
 
 _PREFERENCE_MEMORY_DDL = """
 CREATE TABLE IF NOT EXISTS preference_memory (
-    key TEXT PRIMARY KEY,
-    value REAL NOT NULL,
+    key TEXT PRIMARY KEY CHECK (key IN (
+        'blur_laplacian_threshold',
+        'exposure_clip_ratio',
+        'variant_similarity_threshold',
+        'burst_similarity_threshold'
+    )),
+    value REAL NOT NULL CHECK (typeof(value) IN ('real', 'integer')),
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL CHECK (updated_by IN ('default', 'cli', 'agent_confirmed'))
 )

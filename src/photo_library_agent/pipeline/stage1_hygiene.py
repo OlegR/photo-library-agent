@@ -167,6 +167,10 @@ class PipelineCandidate:
     pre_1995_confirmed: bool = False
     anomaly_reasons: list[str] = field(default_factory=list)
     requires_staged_write: bool = False
+    blur_laplacian_score: float | None = None
+    exposure_clip_ratio: float | None = None
+    dark_ratio: float | None = None
+    bright_ratio: float | None = None
     counter_seq: int | None = None
     target_path: Path | None = None
     xmp_target_path: Path | None = None
