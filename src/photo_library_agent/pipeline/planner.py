@@ -450,6 +450,15 @@ def filter_needs_date_items(db: LibraryDB, filter_criteria: NeedsDateFilter) -> 
         hints: dict[str, object] = {}
         if row.original_inbox_folder:
             hints["original_inbox_folder"] = row.original_inbox_folder
+        cur_path = Path(row.current_path)
+        try:
+            st = cur_path.lstat()
+        except OSError:
+            st = None
+        if st is not None and not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+            hints["file_mtime"] = (
+                datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")
+            )
         if fn_hint is not None:
             hints["filename_timestamp_hint"] = fn_hint.isoformat()
         if row.original_exif_date:

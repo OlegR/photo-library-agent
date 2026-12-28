@@ -77,14 +77,8 @@ def classify_m11_screenshot(cand: PipelineCandidate) -> str | None:
     if cand.media_type != "photo":
         return None
 
-    img_capture = get_tag(cand.tags, "Apple:ImageCaptureType", "MakerNotes:ImageCaptureType")
-    if img_capture is not None:
-        try:
-            if int(float(str(img_capture))) == 1:
-                return "screenshot_apple_image_capture_type"
-        except ValueError:
-            pass
-
+    # Note: Do NOT check Apple:ImageCaptureType == 1 here — in Apple MakerNotes
+    # (ExifTool Image::ExifTool::Apple), 1 == 'ProRAW' (camera photo), NOT Screenshot.
     user_comment = clean_tag_str(get_tag(cand.tags, "ExifIFD:UserComment", "EXIF:UserComment"))
     if user_comment and user_comment.casefold() == "screenshot":
         return "screenshot_exif_user_comment"

@@ -126,11 +126,20 @@ def test_cli_needs_date_list_resolve_and_exit_codes(
         )
 
     base = _base_args(tmp_path)
+    res_table = runner.invoke(app, [*base, "needs-date", "list", "--batch-id", "batch-1"])
+    assert res_table.exit_code == 0, res_table.output
+    assert "item-nd-1" in res_table.output
+    assert "trip/undated.jpg" in res_table.output
+    assert "missing_date" in res_table.output
+    assert "mtime=" in res_table.output
+    assert "Found 1 items in _needs_date/." in res_table.output
+
     res_list = runner.invoke(app, [*base, "needs-date", "list", "--batch-id", "batch-1", "--json"])
     assert res_list.exit_code == 0, res_list.output
     listed = json.loads(res_list.output)
     assert len(listed["items"]) == 1
     assert listed["items"][0]["item_id"] == "item-nd-1"
+    assert "file_mtime" in listed["items"][0]["candidate_hints"]
 
     # Rejects ambiguous 0 or 2 resolution flags with exit code 2
     res_no_flag = runner.invoke(app, [*base, "needs-date", "resolve", "--batch-id", "batch-1"])
