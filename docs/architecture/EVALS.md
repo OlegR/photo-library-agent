@@ -16,10 +16,10 @@ Because `photo-library-agent` is a **Public** GitHub repository (`OlegR/photo-li
 | **Formatting** | `uv run ruff format --check src tests scripts` | `ubuntu-latest` | 0 formatting diffs |
 | **Linting & Import Rules** | `uv run ruff check src tests scripts` | `ubuntu-latest` | 0 errors/warnings |
 | **Static Type Safety** | `uv run mypy --strict src` | `ubuntu-latest` | 0 type errors |
-| **Unit & Integration Suite** | `uv run pytest -q` (with real `exiftool` installed; `ffmpeg` added in M1.2) | `ubuntu-latest` AND `macos-latest` | 100% pass; zero personal binary media in repo |
+| **Unit & Integration Suite** | `uv run pytest -q` (with real `exiftool` installed; `ffmpeg` added in M1.2) | `ubuntu-latest` AND `macos-15` | 100% pass; zero personal binary media in repo |
 | **Public-Repo Privacy Guard** | `.github/workflows/privacy-guard.yml` (`gitleaks` + `python3 scripts/privacy_check.py`) + local `.githooks/pre-commit` & `.githooks/pre-push` | `ubuntu-latest` | 0 tracked media/sidecar/`.db`/`.db-wal`/`.db-shm`/`.db-journal`/`.sqlite*`/`.agent.lock`/`.tmp_staging`/`.__agent_*.partial`/`.env` files; 0 leaked secrets/PII/paths |
 
-*(Note: `macos-latest` verifies APFS/Unicode NFC-NFD Ukrainian month names `01 Січень`..`12 Грудень`, `fcntl.flock`, `pillow-heif`, and `exiftool` integration natively on macOS.)*
+*(Note: `macos-15` verifies APFS/Unicode NFC-NFD Ukrainian month names `01 Січень`..`12 Грудень`, `fcntl.flock`, `pillow-heif`, and `exiftool` integration natively on macOS.)*
 
 ---
 

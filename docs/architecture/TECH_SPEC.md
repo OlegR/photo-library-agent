@@ -78,7 +78,7 @@ photo-library-agent/
 ├── uv.lock
 ├── .github/workflows/
 │   ├── privacy-guard.yml              # Active CI: gitleaks full-history + scripts/privacy_check.py
-│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-latest (ffmpeg added in M1.2)
+│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-15 (ffmpeg added in M1.2)
 ├── .githooks/
 │   ├── pre-commit                     # Local hook: scripts/privacy_check.py --staged
 │   └── pre-push                       # Local hook: full scripts/privacy_check.py (+ local gitleaks if installed)
@@ -599,4 +599,4 @@ Because `photo-library-agent` is a **Public** GitHub repository:
 2. **Code DoD per PR:** `ruff format --check` + `ruff check` + `mypy --strict` + `pytest` + security/hygiene scan (verify no tracked media/db/secret tokens).
 3. **GitHub Actions CI (`.github/workflows/ci.yml`):**
    - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
-   - **Job 2 (`macos-ci` on `macos-latest`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).
+   - **Job 2 (`macos-ci` on `macos-15`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).

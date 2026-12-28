@@ -48,5 +48,5 @@ Spawning a new `exiftool` Perl subprocess per file (`100,000` spawns) would take
 ## 4. Consequences
 
 - **M1.1 Prerequisites:** Only Python dependencies (`pillow`, `pillow-heif`, etc.) + `exiftool` (already installed at `13.59`) are required for M1.1. `ffmpeg`/`ffprobe` (and installing `ffmpeg` in GitHub Actions CI) is deferred strictly to **M1.2** (`M1.1` builds zero `ffmpeg` stub wrappers or CI setup).
-- **CI Compatibility:** Both `ubuntu-latest` (`apt install libimage-exiftool-perl`, adding `ffmpeg` in M1.2) and `macos-latest` (`brew install exiftool`, adding `ffmpeg` in M1.2) support the exact same binary interface cleanly.
+- **CI Compatibility:** Both `ubuntu-latest` (`apt install libimage-exiftool-perl`, adding `ffmpeg` in M1.2) and `macos-15` (`brew install exiftool`, adding `ffmpeg` in M1.2) support the exact same binary interface cleanly.
 - **Security:** Disabling XML DTDs/external entity expansion (`defusedxml` or explicit `XMLParser` guard) prevents XXE vulnerabilities when scanning untrusted third-party `.xmp` sidecars from external dumps.
