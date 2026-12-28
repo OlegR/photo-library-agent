@@ -34,13 +34,12 @@ def test_m11_screenshots_dims_tags_prefixes_and_companion_cascade(tmp_path: Path
         assert (cfg.needs_date_dir / "IMG_0010.mov").exists()
 
         # 2. Screenshot triggers in _inbox/:
-        # (a) Apple:ImageCaptureType == 1 + paired CID in _needs_date/ & paired RAW
+        # (a) ExifIFD:UserComment == Screenshot + paired CID in _needs_date/ & paired RAW
         s1 = write_synthetic_jpeg(
             cfg.inbox_dir / "shot_usercomment.jpg",
             size=(20, 20),
             color=(11, 22, 33),
             apple_content_id="CID-SCREEN-CASCADE",
-            apple_capture_type=1,
             tags={
                 "EXIF:DateTimeOriginal": "2026:12:01 10:00:00",
                 "ExifIFD:UserComment": "Screenshot",
@@ -90,6 +89,17 @@ def test_m11_screenshots_dims_tags_prefixes_and_companion_cascade(tmp_path: Path
                 "IFD0:Model": "A7",
             },
         )
+        # - Apple ProRAW camera JPEG with ImageCaptureType == 1 must archive (GitHub #12)
+        proraw_jpg = write_synthetic_jpeg(
+            cfg.inbox_dir / "proraw_photo.jpg",
+            size=(24, 16),
+            apple_capture_type=1,
+            tags={
+                "EXIF:DateTimeOriginal": "2026:12:01 10:06:00",
+                "IFD0:Make": "Apple",
+                "IFD0:Model": "iPhone 17 Pro Max",
+            },
+        )
 
         plan = core.plan_inbox_ingest()
         rev_map = {Path(a.source_path).name: a for a in plan.review_actions}
@@ -101,6 +111,7 @@ def test_m11_screenshots_dims_tags_prefixes_and_companion_cascade(tmp_path: Path
 
         assert clean_jpg.name in arc_names
         assert cam_png.name in arc_names
+        assert proraw_jpg.name in arc_names
 
         res = core.execute_plan(plan.plan_token)
         assert res.status == "SUCCEEDED"
@@ -291,8 +302,10 @@ def test_companion_reentry_preserves_manual_date_dual_anchors_and_nd_raw_xmp(
         write_synthetic_jpeg(
             cfg.inbox_dir / "dup_anchor" / "IMG_9001.jpg",
             size=(16, 12),
-            apple_capture_type=1,
-            tags={"EXIF:DateTimeOriginal": "2026:12:05 10:00:00"},
+            tags={
+                "EXIF:DateTimeOriginal": "2026:12:05 10:00:00",
+                "ExifIFD:UserComment": "Screenshot",
+            },
         )
         p_casc = core.plan_inbox_ingest()
         assert any(

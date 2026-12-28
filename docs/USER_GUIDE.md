@@ -270,13 +270,14 @@ photo-agent ingest --tz Europe/Kyiv
 ```bash
 photo-agent needs-date list
 ```
+Команда виводить список файлів у `_needs_date/` із їхнім `ID` (UUID), назвою файлу, причиною (`missing_date`, `future_date` тощо), камерою, поточною датою та підказками (зокрема `mtime=...` — датою файлу на диску).
 
 Доступні фільтри (працюють як для `list`, так і для `resolve`):
 - `--batch-id <str>`
 - `--folder <str>`
 - `--camera <str>`
 - `--reason <str>` (наприклад, `missing_date`, `zero_date`, `future_date`, `epoch_reset`, `pre_1995`, `web_export_chaos`)
-- `--ids <str>` — ID елементів через кому (наприклад, `--ids 1,2,3`)
+- `--ids <str>` — `ID` (UUID) потрібних файлів зі списку `needs-date list` через кому (наприклад, `--ids "<ID1>,<ID2>"`)
 - `--json` — вивід у форматі JSON
 
 #### Вирішення проблемних дат (`needs-date resolve`)
@@ -285,7 +286,7 @@ photo-agent needs-date list
 1. **`--assign-date <str>`** — задати точну дату й час (EXIF/ISO формат).
    *Валідація:* відхиляються епохи `1970` / `1904`, дати в майбутньому (`> now + 24h`), а також дати раніше `1995` року без прапорця `--confirm-pre-1995`.
    ```bash
-   photo-agent needs-date resolve --ids 1,2 --assign-date "2024-08-24 14:30:00" --tz Europe/Kyiv
+   photo-agent needs-date resolve --ids "<ID1>,<ID2>" --assign-date "2024-08-24 14:30:00" --tz Europe/Kyiv
    ```
 
 2. **`--assign-approx <str>`** — задати приблизну дату в одному з трьох форматів:
@@ -293,7 +294,7 @@ photo-agent needs-date list
    - `YYYY-MM` (`month_approx`)
    - `YYYY` (`year_approx`)
    ```bash
-   photo-agent needs-date resolve --ids 3 --assign-approx "2024-06" --tz Europe/Kyiv
+   photo-agent needs-date resolve --ids "<ID3>" --assign-approx "2024-06" --tz Europe/Kyiv
    ```
    > Для деяких самодостатніх форматів (зокрема `.png`) приблизна дата може супроводжуватися попередженням `dec030_potential_xmp_fallback`.
 
@@ -304,12 +305,12 @@ photo-agent needs-date list
 
 4. **`--tz-retag <str>`** — перепризначити часовий пояс (`+HH:MM` або IANA, наприклад `Europe/Kyiv`), зберігаючи локальний час на годиннику і перераховуючи UTC-теги контейнера (заборонено для `missing_date` та `zero_date`):
    ```bash
-   photo-agent needs-date resolve --ids 4 --tz-retag "Europe/Kyiv"
+   photo-agent needs-date resolve --ids "<ID4>" --tz-retag "Europe/Kyiv"
    ```
 
 5. **`--confirm-existing`** — підтвердити поточну дату файлу як коректну:
    ```bash
-   photo-agent needs-date resolve --ids 5 --confirm-existing --tz Europe/Kyiv
+   photo-agent needs-date resolve --ids "<ID5>" --confirm-existing --tz Europe/Kyiv
    ```
    *Валідація:* відхиляється для `missing_date`, `zero_date`, `future_date`, `epoch_reset` (`1970`/`1904`), `pre_1995` (без `--confirm-pre-1995`), а також `web_export_chaos` без валідного `EXIF:DateTimeOriginal` (фото) чи тегу створення контейнера (відео).
 

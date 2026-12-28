@@ -16,6 +16,7 @@ from photo_library_agent.config import RuntimeConfig
 from photo_library_agent.contracts import (
     DryRunPlan,
     NeedsDateActionType,
+    NeedsDateBatch,
     NeedsDateFilter,
     NeedsDateResolution,
 )
@@ -87,6 +88,52 @@ def _print_plan_summary(plan: DryRunPlan) -> None:
         _stdout_console.print(f"  ... ({len(plan.all_actions) - 20} more actions)")
     for warning in plan.warnings:
         _stdout_console.print(f"[yellow]WARNING [{warning.code}]:[/yellow] {warning.message}")
+
+
+def _format_candidate_hints(hints: dict[str, object]) -> str:
+    parts: list[str] = []
+    if "file_mtime" in hints:
+        parts.append(f"mtime={hints['file_mtime']}")
+    if "filename_timestamp_hint" in hints:
+        parts.append(f"fn={hints['filename_timestamp_hint']}")
+    if "original_exif_date" in hints:
+        parts.append(f"exif={hints['original_exif_date']}")
+    for key, val in hints.items():
+        if key not in {
+            "file_mtime",
+            "filename_timestamp_hint",
+            "original_exif_date",
+            "original_inbox_folder",
+        }:
+            parts.append(f"{key}={val}")
+    return "; ".join(parts) or "-"
+
+
+def _print_needs_date_batch(batch: NeedsDateBatch) -> None:
+    if batch.items:
+        _stdout_console.print(f"[bold]_needs_date/ items ({len(batch.items)}):[/bold]")
+        for idx, item in enumerate(batch.items, start=1):
+            file_name = Path(item.current_path).name
+            display_file = (
+                f"{item.original_inbox_folder}/{file_name}"
+                if item.original_inbox_folder and item.original_inbox_folder != "."
+                else file_name
+            )
+            reasons = ", ".join(item.anomaly_reasons) or "-"
+            meta_parts: list[str] = [f"[yellow]{reasons}[/yellow]"]
+            if item.camera:
+                meta_parts.append(f"camera={item.camera}")
+            if item.current_timestamp:
+                meta_parts.append(f"date={item.current_timestamp}")
+            hints_str = _format_candidate_hints(item.candidate_hints)
+            if hints_str != "-":
+                meta_parts.append(hints_str)
+            _stdout_console.print(
+                f"  [dim]{idx}.[/dim] [bold]{display_file}[/bold]  |  " + "  |  ".join(meta_parts),
+                soft_wrap=True,
+            )
+            _stdout_console.print(f"     [cyan]id:[/cyan] {item.item_id}", soft_wrap=True)
+    _stdout_console.print(f"Found {len(batch.items)} items in _needs_date/.")
 
 
 def _handle_error(exc: Exception, json_mode: bool) -> int:
@@ -311,7 +358,7 @@ def needs_date_list_cmd(
     if json_output:
         _emit_json(batch)
     else:
-        _stdout_console.print(f"Found {len(batch.items)} items in _needs_date/.")
+        _print_needs_date_batch(batch)
 
 
 @needs_date_app.command("resolve")

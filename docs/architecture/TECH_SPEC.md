@@ -445,7 +445,7 @@ Every file in `_inbox/` passes through a lightweight (~60-line) 4 KB header pref
 
 ### 6.4 Stage 3 & Stage 4 — Clutter, Companion Cascade & `RAW+JPEG`
 - **Stage 3 (`screenshots > variants`):**
-  - *M1.1:* Match `Apple:ImageCaptureType == 1` (`exiftool -n`), case-insensitive `EXIF:UserComment == "Screenshot"`, `"Screenshot"`/`"screencapture"` in `PNG:Software` / `XMP:CreatorTool`, filename prefix `Screenshot_`, `Screenshot `, `Screen Shot `, `Знімок екрана`, `Скріншот`, OR non-camera `.png` (`Make` & `Model` both absent) matching either `(W, H)` or `(H, W)` in `domain_rules.md §6.3` mobile/desktop sets (`DEC-024`, `DEC-033`). Never match untagged `.jpg` by dimensions in M1.1.
+  - *M1.1:* Match case-insensitive `EXIF:UserComment == "Screenshot"`, `"Screenshot"`/`"screencapture"` in `PNG:Software` / `IFD0:Software` / `EXIF:Software` / `XMP:CreatorTool`, filename prefix `Screenshot_`, `Screenshot `, `Screen Shot `, `Знімок екрана`, `Скріншот`, OR non-camera `.png` (`Make` & `Model` both absent) matching either `(W, H)` or `(H, W)` in `domain_rules.md §6.3` mobile/desktop sets (`DEC-024`, `DEC-033`). Never match `Apple:ImageCaptureType == 1` (`ProRAW`) or untagged `.jpg` by dimensions in M1.1.
   - *M1.2:* Add VLM clutter classifier (`receipt`, `document`, `meme`, `screenshot`) on remaining photos (`ADR-005`).
   - *Cascade:* Any companion (`ContentIdentifier` Live `.mov <= 5s`, or `RAW` matching `§5.1`) routes directly to `_review/screenshots/` (scoped strictly within selected `NeedsDateBatch` during `NeedsDateBatch` re-entry per `DEC-053`).
 - **Stage 4 (Companions → `_review/variants/`):**
