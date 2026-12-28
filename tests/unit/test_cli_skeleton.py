@@ -22,6 +22,25 @@ from tests.fixtures.synthetic import write_synthetic_jpeg, write_synthetic_png
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_profile_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_cfg"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    for var in (
+        "PLA_PROFILE",
+        "PLA_LIBRARY",
+        "PLA_ARCHIVE_ROOT",
+        "PLA_INCOMING",
+        "PLA_STAGING_ROOT",
+        "PLA_DATA_DIR",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 def _base_args(tmp_path: Path) -> list[str]:
     return [
         "--archive-root",
@@ -31,6 +50,38 @@ def _base_args(tmp_path: Path) -> list[str]:
         "--data-dir",
         str(tmp_path / "data"),
     ]
+
+
+def test_cli_unconfigured_fails_fast_instead_of_sandbox_default() -> None:
+    res = runner.invoke(app, ["reconcile", "--json"])
+    assert res.exit_code == 2
+    res_cfg = runner.invoke(app, ["config", "show", "--json"])
+    assert res_cfg.exit_code == 0, res_cfg.output
+    assert json.loads(res_cfg.output)["configured"] is False
+
+
+def test_cli_library_incoming_aliases_match_archive_staging(tmp_path: Path) -> None:
+    (tmp_path / "archive").mkdir()
+    (tmp_path / "staging" / "_inbox").mkdir(parents=True)
+    res = runner.invoke(
+        app,
+        [
+            "--library",
+            str(tmp_path / "archive"),
+            "--incoming",
+            str(tmp_path / "staging"),
+            "config",
+            "show",
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["configured"] is True
+    assert data["data_dir_auto_derived"] is True
+    assert data["sources"]["library_root"] == "cli"
+    assert data["sources"]["incoming_root"] == "cli"
+    assert data["sources"]["data_dir"] == "auto"
 
 
 def test_cli_reconcile_index_ingest_and_apply_exit_codes(tmp_path: Path) -> None:

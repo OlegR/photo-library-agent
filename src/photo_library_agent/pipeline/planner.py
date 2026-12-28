@@ -48,6 +48,7 @@ from photo_library_agent.pipeline.stage5_dates import (
     parse_filename_timestamp,
     resolve_needs_date_candidates,
     run_stage5_dates,
+    validate_needs_date_resolution_args,
 )
 from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.magic_bytes import VIDEO_EXTS
@@ -179,6 +180,7 @@ def plan_inbox(
                     original_xmp_sha256=cand.xmp_sha256,
                     file_size=cand.file_size,
                     pixel_hash=cand.pixel_hash,
+                    perceptual_hash=cand.perceptual_hash,
                     width=cand.width,
                     height=cand.height,
                     exif_make=cand.exif_make,
@@ -236,10 +238,7 @@ def plan_reentry(
     on_progress: Callable[[ProgressEvent], None] | None = None,
 ) -> DryRunPlan:
     """Build read-only DryRunPlan for NEEDS_DATE_REENTRY per DEC-023 / DEC-039 / DEC-053."""
-    if resolution.action in {"assign_date", "assign_approx", "clock_shift", "tz_retag"} and (
-        not resolution.value or not resolution.value.strip()
-    ):
-        raise PolicyError(f"Action {resolution.action} requires a non-empty value.")
+    validate_needs_date_resolution_args(resolution)
 
     if not batch.items:
         raise PolicyError("No _needs_date items matched the provided filter criteria.")
@@ -303,6 +302,7 @@ def plan_reentry(
             xmp_source_path=row_xmp_p,
             xmp_sha256=row.original_xmp_sha256,
             pixel_hash=row.pixel_hash,
+            perceptual_hash=row.perceptual_hash,
             width=row.width,
             height=row.height,
             exif_make=row.exif_make,
@@ -456,9 +456,12 @@ def filter_needs_date_items(db: LibraryDB, filter_criteria: NeedsDateFilter) -> 
         except OSError:
             st = None
         if st is not None and not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
-            hints["file_mtime"] = (
-                datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")
-            )
+            try:
+                hints["file_mtime"] = (
+                    datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")
+                )
+            except (OverflowError, OSError, ValueError):
+                hints["file_mtime"] = "out_of_range"
         if fn_hint is not None:
             hints["filename_timestamp_hint"] = fn_hint.isoformat()
         if row.original_exif_date:

@@ -228,8 +228,7 @@ classDiagram
         -tx_manager: StagingTxManager
         -db: LibraryDB
         +reconcile(on_progress) ReconcileReport
-        +index_archive(on_progress) IndexStats
-        +index_archive_backfill_M12(backfill_phash, on_progress) IndexStats
+        +index_archive(on_progress, backfill_phash) IndexStats
         +plan_inbox_ingest(tz) DryRunPlan
         +list_needs_date(filter) NeedsDateBatch
         +plan_needs_date_resolution(sel, res) DryRunPlan
@@ -309,15 +308,18 @@ classDiagram
 
     class MediaDecoder {
         <<PillowHeifNumPy>>
-        +compute_pixel_hash_and_dims(path) DecodedImageInfo
-        +decode_pixel_hashes_batch(paths) dict
-        +compute_phash_dct64_v1_M12(img) int
+        +compute_pixel_hash_and_dims(path, include_phash) DecodedImageInfo
+        +decode_pixel_hashes_batch(paths, include_phash) dict
+        +compute_phash_dct64_v1(path) DecodedPhashInfo
+        +extract_raw_preview_and_phash(raw_path, exiftool) DecodedPhashInfo
+        +chunked_hamming_similarity(queries, corpus, chunk_size) ndarray
         +score_blur_exposure_M12(img) QualityMetrics
     }
 
     class VideoAdapter {
         <<FFmpegFFprobeM12>>
-        +extract_keyframes(video_path) list
+        +probe_duration_sec(video_path) float
+        +extract_keyframes(video_path, max_frames) list
     }
 
     class ReadOnlyArchiveFS {
@@ -341,7 +343,10 @@ classDiagram
         +upsert_staging_journal(row)
         +list_approx_archive_items() list
         +get_folder_cursor(key)
-        +save_plan(plan)
+        +save_dry_run_plan(plan)
+        +reset_perceptual_hashes_for_algo(algo)
+        +list_preference_rows()
+        +upsert_preference_row(key, value, updated_by)
     }
 
     TyperCLI --> PhotoLibraryCore

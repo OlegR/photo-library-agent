@@ -169,21 +169,20 @@ def test_readonly_archive_fs_exposes_zero_mutating_methods() -> None:
             )
 
 
-def test_no_m12_stubs_in_m11() -> None:
-    """Verify SIMP-001 compliance: zero M1.2 stubs, tables, CLI commands, or ffmpeg in M1.1."""
+def test_no_future_m12_stage_stubs_in_stage1() -> None:
+    """Verify Stage 1 only enables Stage 1 artifacts and blocks unbuilt Stage 2-4 stubs."""
     forbidden_paths = [
         PKG_ROOT / "agent",
         PKG_ROOT / "tools" / "vlm_provider.py",
-        PKG_ROOT / "tools" / "video_adapter.py",
         PKG_ROOT / "pipeline" / "stage6_variants_bursts.py",
         PKG_ROOT / "pipeline" / "stage7_quality.py",
         REPO_ROOT / "scripts" / "run_evals.py",
     ]
     for path in forbidden_paths:
-        assert not path.exists(), f"M1.2 stub path must not exist in M1.1: {path}"
+        assert not path.exists(), f"Future M1.2 stage stub must not exist yet: {path}"
 
     schema_text = (PKG_ROOT / "db" / "schema.py").read_text(encoding="utf-8")
-    assert "preference_memory" not in schema_text
+    assert "preference_memory" in schema_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "ffmpeg" in ci_text.lower()

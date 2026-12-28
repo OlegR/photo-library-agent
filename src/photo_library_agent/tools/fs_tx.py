@@ -69,6 +69,10 @@ class ReadOnlyArchiveFS:
             raise PolicyError(f"Archive path {rel_path!r} escapes archive_root.")
         return candidate
 
+    def resolve_readonly_path(self, rel_path: str) -> Path:
+        """Resolve an archive relative POSIX path strictly inside archive_root."""
+        return self._resolve_inside(rel_path)
+
     def walk_archive(self) -> Iterator[tuple[str, Path, os.stat_result]]:
         """Yield (NFC relative POSIX path, absolute Path, lstat_result) read-only."""
         if not self._root.exists():
@@ -152,11 +156,13 @@ class AtomicFS:
 
         try:
             with os.fdopen(fd, "wb") as out_fh, _open_regular_readonly(src) as in_fh:
+                src_st = os.fstat(in_fh.fileno())
                 while chunk := in_fh.read(_HASH_CHUNK_BYTES):
                     out_fh.write(chunk)
                     digest.update(chunk)
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
+            os.utime(partial, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
             expected_sha = digest.hexdigest()
             actual_sha = cls.sha256_file(partial)
             if actual_sha != expected_sha:

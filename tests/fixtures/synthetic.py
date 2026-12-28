@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import struct
 import subprocess
 from collections.abc import Mapping
@@ -130,14 +131,83 @@ def write_synthetic_dng(
     path: Path,
     size: tuple[int, int] = (16, 12),
     tags: Mapping[str, str] | None = None,
+    *,
+    preview_size: tuple[int, int] | None = None,
+    preview_color: tuple[int, int, int] = (120, 60, 30),
+    preview_bytes: bytes | None = None,
 ) -> Path:
-    """Write valid TIFF+DNGVersion stub recognizable by ExifTool as DNG RAW."""
+    """Write valid TIFF+DNGVersion stub with optional embedded SubIFD JPEG PreviewImage."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", size, (70, 80, 90)).save(path, format="TIFF")
-    all_tags = {"IFD0:DNGVersion": "1 4 0 0"}
+    raw_preview = preview_bytes
+    if raw_preview is None and preview_size is not None:
+        buf = io.BytesIO()
+        Image.new("RGB", preview_size, preview_color).save(buf, format="JPEG")
+        raw_preview = buf.getvalue()
+
+    if raw_preview is None:
+        Image.new("RGB", size, (70, 80, 90)).save(path, format="TIFF")
+    else:
+        w, h = size
+        raw_pixels = b"\x40" * (w * h)
+        pw, ph = preview_size or (64, 48)
+        ifd0_count = 12
+        ifd0_start = 8
+        subifd_offset = ifd0_start + 2 + ifd0_count * 12 + 4
+        subifd_count = 9
+        raw_offset = subifd_offset + 2 + subifd_count * 12 + 4
+        jpeg_offset = raw_offset + len(raw_pixels)
+
+        def _entry(tag: int, typ: int, cnt: int, val_or_bytes: int | bytes) -> bytes:
+            if isinstance(val_or_bytes, int):
+                return struct.pack("<HHII", tag, typ, cnt, val_or_bytes)
+            return struct.pack("<HHI", tag, typ, cnt) + val_or_bytes.ljust(4, b"\x00")
+
+        ifd0 = (
+            struct.pack("<H", ifd0_count)
+            + b"".join(
+                [
+                    _entry(254, 4, 1, 0),
+                    _entry(256, 4, 1, w),
+                    _entry(257, 4, 1, h),
+                    _entry(258, 3, 1, 8),
+                    _entry(259, 3, 1, 1),
+                    _entry(262, 3, 1, 1),
+                    _entry(273, 4, 1, raw_offset),
+                    _entry(277, 3, 1, 1),
+                    _entry(278, 4, 1, h),
+                    _entry(279, 4, 1, len(raw_pixels)),
+                    _entry(330, 4, 1, subifd_offset),
+                    _entry(50706, 1, 4, b"\x01\x04\x00\x00"),
+                ]
+            )
+            + struct.pack("<I", 0)
+        )
+        subifd = (
+            struct.pack("<H", subifd_count)
+            + b"".join(
+                [
+                    _entry(254, 4, 1, 1),
+                    _entry(256, 4, 1, pw),
+                    _entry(257, 4, 1, ph),
+                    _entry(259, 3, 1, 7),
+                    _entry(262, 3, 1, 6),
+                    _entry(273, 4, 1, jpeg_offset),
+                    _entry(277, 3, 1, 3),
+                    _entry(278, 4, 1, ph),
+                    _entry(279, 4, 1, len(raw_preview)),
+                ]
+            )
+            + struct.pack("<I", 0)
+        )
+        path.write_bytes(
+            b"II*\x00" + struct.pack("<I", ifd0_start) + ifd0 + subifd + raw_pixels + raw_preview
+        )
+
+    all_tags = {"IFD0:DNGVersion": "1 4 0 0"} if raw_preview is None else {}
     if tags:
         all_tags.update(tags)
-    seed_exif_tags(path, all_tags)
+    if all_tags:
+        seed_exif_tags(path, all_tags)
     return path
 
 
@@ -241,6 +311,40 @@ def write_synthetic_mpeg(path: Path) -> Path:
     seq = bytes.fromhex("000001b301001012ffffe020") + bytes.fromhex("000001b7")
     ps = bytes.fromhex("000001ba2100010001800001") + seq
     path.write_bytes(ps)
+    return path
+
+
+def write_synthetic_mp4_with_ffmpeg(
+    path: Path,
+    *,
+    width: int = 320,
+    height: int = 240,
+    duration_sec: float = 2.0,
+    color: str = "blue",
+    tags: Mapping[str, str] | None = None,
+) -> Path:
+    """Create a real playable MP4 video via ffmpeg for VideoAdapter tests."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={color}:s={width}x{height}:d={duration_sec}",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    if tags:
+        seed_exif_tags(path, tags)
     return path
 
 

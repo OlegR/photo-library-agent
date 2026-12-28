@@ -261,7 +261,7 @@ class StagingTxManager:
                     original_xmp_sha256=action.original_xmp_sha256,
                     post_edit_xmp_sha256=None,
                     pixel_hash=action.pixel_hash,
-                    perceptual_hash=None,
+                    perceptual_hash=action.perceptual_hash,
                     width=action.width,
                     height=action.height,
                     exif_make=action.exif_make,

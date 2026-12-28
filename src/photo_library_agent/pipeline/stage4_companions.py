@@ -361,6 +361,7 @@ def _apply_dec045_inheritance(
     if still.date_source in {
         "inherited_raw",
         "manual_exact",
+        "manual_mtime",
         "manual_approx",
         "manual_shift",
         "manual_tz",

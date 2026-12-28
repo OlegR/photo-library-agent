@@ -345,7 +345,8 @@ def test_sec003_symlink_subdir_and_sec004_privacy_check_cyrillic_and_windows_pat
         capture_output=True,
     )
     win_doc = fake_repo / "01 Січень_note.md"
-    win_doc.write_text("Leaked path: C:\\Users\\Alice\\Photos\\x.jpg\n", encoding="utf-8")
+    fake_leak = "Leaked path: C:\\Users\\Alice\\Photos\\x.jpg\n"  # privacy-guard: ignore
+    win_doc.write_text(fake_leak, encoding="utf-8")
     cyr_media = fake_repo / "01 Січень" / "фото.jpg"
     cyr_media.parent.mkdir(parents=True)
     cyr_media.write_bytes(b"fake-jpg")

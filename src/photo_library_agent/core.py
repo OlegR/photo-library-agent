@@ -6,7 +6,7 @@ import os
 import re
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 
@@ -30,7 +30,7 @@ from photo_library_agent.db.store import LibraryDB, utc_now_iso
 from photo_library_agent.errors import PolicyError, VolumeIOError
 from photo_library_agent.guardrails.policy import GuardrailsPolicy
 from photo_library_agent.pipeline.crash_reconcile import CrashReconcileService
-from photo_library_agent.pipeline.naming import UKRAINIAN_MONTHS
+from photo_library_agent.pipeline.naming import UKRAINIAN_MONTHS, is_safe_regular_file
 from photo_library_agent.pipeline.planner import (
     filter_needs_date_items,
     plan_inbox,
@@ -38,15 +38,29 @@ from photo_library_agent.pipeline.planner import (
 )
 from photo_library_agent.pipeline.stage1_hygiene import PipelineCandidate
 from photo_library_agent.pipeline.stage2_dedup import compute_exif_completeness_score
-from photo_library_agent.pipeline.stage5_dates import extract_candidate_date
+from photo_library_agent.pipeline.stage5_dates import (
+    extract_candidate_date,
+    validate_needs_date_resolution_args,
+)
 from photo_library_agent.pipeline.stage8_execute import StagingTxManager
 from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.fs_tx import ReadOnlyArchiveFS
-from photo_library_agent.tools.magic_bytes import ALLOWED_MEDIA_EXTS, VIDEO_EXTS
+from photo_library_agent.tools.magic_bytes import (
+    ALLOWED_MEDIA_EXTS,
+    PHOTO_EXTS,
+    RAW_EXTS,
+    VIDEO_EXTS,
+)
 from photo_library_agent.tools.media_decoder import (
+    PHASH_ALGO_VERSION,
+    CorruptedImageError,
     DecodedImageInfo,
+    DecodedPhashInfo,
+    decode_phash_batch,
     decode_pixel_hashes_batch,
+    extract_raw_preview_and_phash,
     is_pixel_hash_supported,
+    uint64_to_int64,
 )
 
 _INDEX_CHUNK_SIZE = 256
@@ -162,50 +176,62 @@ class PhotoLibraryCore:
     def index_archive(
         self,
         on_progress: Callable[[ProgressEvent], None] | None = None,
+        *,
+        backfill_phash: bool = False,
     ) -> IndexStats:
         """Run Crash-Reconcile First, then incrementally index <ARCHIVE_ROOT> read-only (UC-10)."""
         started = time.monotonic()
         with self.guardrails.acquire_flock():
             self.reconciler.reconcile_all()
-            existing = {item.path: item for item in self.db.list_archive_items()}
-            seen_paths: set[str] = set()
-            new_indexed = 0
-            skipped_unchanged = 0
-            corrupt_logged = 0
             now = utc_now_iso()
 
             walked = list(self.archive_fs.walk_archive())
+            walked_abs_by_rel: dict[str, Path] = {}
             media_entries: list[tuple[str, Path, os.stat_result]] = []
             xmp_rel_set: set[str] = set()
             for rel, abs_p, st in walked:
                 ext = Path(rel).suffix.lower()
                 if ext in ALLOWED_MEDIA_EXTS:
                     media_entries.append((rel, abs_p, st))
+                    walked_abs_by_rel[rel] = abs_p
                 elif ext == ".xmp":
                     xmp_rel_set.add(rel)
 
             total_files = len(media_entries)
-            changed_entries: list[
-                tuple[str, Path, os.stat_result, ArchiveItemRecord | None, bool]
-            ] = []
-            for rel_path, abs_p, st in media_entries:
-                seen_paths.add(rel_path)
-                prev = existing.get(rel_path)
-                has_xmp = f"{rel_path}.xmp" in xmp_rel_set
-                unchanged_media = (
-                    prev is not None and prev.size == st.st_size and prev.mtime == st.st_mtime_ns
-                )
-                xmp_presence_matches = (prev is not None) and (
-                    (prev.xmp_sha256 is not None) == has_xmp
-                )
-                if unchanged_media and xmp_presence_matches:
-                    skipped_unchanged += 1
-                else:
-                    changed_entries.append((rel_path, abs_p, st, prev, has_xmp))
-
-            total_changed = len(changed_entries)
-            processed_idx = 0
             with self.db.transaction():
+                if backfill_phash:
+                    meta = self.db.get_index_metadata()
+                    if meta.perceptual_hash_algo_version != PHASH_ALGO_VERSION:
+                        self.db.reset_perceptual_hashes_for_algo(PHASH_ALGO_VERSION)
+                existing = {item.path: item for item in self.db.list_archive_items()}
+                seen_paths: set[str] = set()
+                new_indexed = 0
+                skipped_unchanged = 0
+                corrupt_logged = 0
+                newly_indexed_paths: set[str] = set()
+
+                changed_entries: list[
+                    tuple[str, Path, os.stat_result, ArchiveItemRecord | None, bool]
+                ] = []
+                for rel_path, abs_p, st in media_entries:
+                    seen_paths.add(rel_path)
+                    prev = existing.get(rel_path)
+                    has_xmp = f"{rel_path}.xmp" in xmp_rel_set
+                    unchanged_media = (
+                        prev is not None
+                        and prev.size == st.st_size
+                        and prev.mtime == st.st_mtime_ns
+                    )
+                    xmp_presence_matches = (prev is not None) and (
+                        (prev.xmp_sha256 is not None) == has_xmp
+                    )
+                    if unchanged_media and xmp_presence_matches:
+                        skipped_unchanged += 1
+                    else:
+                        changed_entries.append((rel_path, abs_p, st, prev, has_xmp))
+
+                total_changed = len(changed_entries)
+                processed_idx = 0
                 for chunk_start in range(0, total_changed, _INDEX_CHUNK_SIZE):
                     chunk = changed_entries[chunk_start : chunk_start + _INDEX_CHUNK_SIZE]
                     chunk_to_exiftool = [
@@ -227,7 +253,11 @@ class PhotoLibraryCore:
                         and abs_p not in et_errs
                         and is_pixel_hash_supported(abs_p.suffix.lower())
                     ]
-                    pixel_map = decode_pixel_hashes_batch(chunk_to_pixel) if chunk_to_pixel else {}
+                    pixel_map = (
+                        decode_pixel_hashes_batch(chunk_to_pixel, include_phash=backfill_phash)
+                        if chunk_to_pixel
+                        else {}
+                    )
 
                     for rel_path, abs_p, st, prev, has_xmp in chunk:
                         processed_idx += 1
@@ -293,6 +323,7 @@ class PhotoLibraryCore:
                         is_unreadable = False
                         error_note: str | None = None
                         pixel_hash: str | None = None
+                        perceptual_hash: int | None = None
                         width: int | None = None
                         height: int | None = None
                         exif_make: str | None = None
@@ -311,6 +342,8 @@ class PhotoLibraryCore:
                                 pixel_hash = p_res.pixel_hash
                                 width = p_res.width
                                 height = p_res.height
+                                if p_res.perceptual_hash_u64 is not None:
+                                    perceptual_hash = uint64_to_int64(p_res.perceptual_hash_u64)
                             else:
                                 is_unreadable = True
                                 error_note = str(p_res)
@@ -379,6 +412,7 @@ class PhotoLibraryCore:
                             post_edit_sha256=prev.post_edit_sha256 if prev else None,
                             xmp_sha256=xmp_sha,
                             pixel_hash=pixel_hash,
+                            perceptual_hash=perceptual_hash,
                             exif_make=exif_make,
                             exif_model=exif_model,
                             exif_completeness_score=exif_score,
@@ -398,12 +432,30 @@ class PhotoLibraryCore:
                             corrupt_logged += 1
                         else:
                             new_indexed += 1
+                            newly_indexed_paths.add(rel_path)
 
                 stale_paths = [p for p in existing if p not in seen_paths]
                 pruned_deleted = self.db.delete_archive_items_by_paths(stale_paths)
 
+                backfilled_archive = 0
+                if backfill_phash:
+                    backfilled_archive, backfill_corrupt, marked_unreadable_paths = (
+                        self._backfill_missing_phashes(
+                            now=now,
+                            walked_abs_by_rel=walked_abs_by_rel,
+                            on_progress=on_progress,
+                        )
+                    )
+                    corrupt_logged += backfill_corrupt
+                    new_indexed -= len(marked_unreadable_paths & newly_indexed_paths)
+
                 # Update monotonic folder_cursors across surviving archive counter files (UC-10)
-                if new_indexed > 0 or corrupt_logged > 0 or pruned_deleted > 0:
+                if (
+                    new_indexed > 0
+                    or corrupt_logged > 0
+                    or pruned_deleted > 0
+                    or backfilled_archive > 0
+                ):
                     self._sync_folder_cursors_from_archive()
                     index_version = self.db.increment_index_version(last_scan_at=now)
                 else:
@@ -419,6 +471,134 @@ class PhotoLibraryCore:
                 duration_sec=round(time.monotonic() - started, 4),
                 index_version=index_version,
             )
+
+    def _backfill_missing_phashes(
+        self,
+        *,
+        now: str,
+        walked_abs_by_rel: Mapping[str, Path],
+        on_progress: Callable[[ProgressEvent], None] | None,
+    ) -> tuple[int, int, set[str]]:
+        """Populate phash_dct64_v1 on archive_items & NEEDS_DATE rows without hashing SHA."""
+        missing_archive = self.db.list_archive_photo_paths_missing_phash()
+        missing_nd = [
+            row
+            for row in self.db.list_needs_date_missing_phash()
+            if Path(row.current_path).suffix.lower() in PHOTO_EXTS
+        ]
+        total_targets = len(missing_archive) + len(missing_nd)
+        if total_targets == 0:
+            return 0, 0, set()
+
+        backfilled_archive = 0
+        corrupt_logged = 0
+        marked_unreadable: set[str] = set()
+        processed = 0
+
+        for chunk_start in range(0, len(missing_archive), _INDEX_CHUNK_SIZE):
+            chunk = missing_archive[chunk_start : chunk_start + _INDEX_CHUNK_SIZE]
+            self_paths: list[tuple[str, Path]] = []
+            raw_paths: list[tuple[str, Path]] = []
+            for rel_path, ext in chunk:
+                abs_p = walked_abs_by_rel.get(rel_path) or self.archive_fs.resolve_readonly_path(
+                    rel_path
+                )
+                if ext.lower() in RAW_EXTS:
+                    raw_paths.append((rel_path, abs_p))
+                elif is_pixel_hash_supported(ext):
+                    self_paths.append((rel_path, abs_p))
+
+            phash_map = (
+                decode_phash_batch([abs_p for _rel, abs_p in self_paths]) if self_paths else {}
+            )
+            updates: list[tuple[int | None, str]] = []
+            for rel_path, abs_p in self_paths:
+                res = phash_map[abs_p]
+                if isinstance(res, DecodedPhashInfo):
+                    updates.append((uint64_to_int64(res.perceptual_hash_u64), rel_path))
+                    backfilled_archive += 1
+                else:
+                    self.db.mark_archive_item_unreadable(rel_path, str(res), updated_at=now)
+                    marked_unreadable.add(rel_path)
+                    corrupt_logged += 1
+
+            for rel_path, abs_p in raw_paths:
+                try:
+                    raw_info = extract_raw_preview_and_phash(abs_p, exiftool=self.exiftool)
+                except VolumeIOError:
+                    raise
+                except CorruptedImageError as exc:
+                    self.db.mark_archive_item_unreadable(rel_path, str(exc), updated_at=now)
+                    marked_unreadable.add(rel_path)
+                    corrupt_logged += 1
+                else:
+                    if raw_info is not None:
+                        updates.append((uint64_to_int64(raw_info.perceptual_hash_u64), rel_path))
+                        backfilled_archive += 1
+
+            if updates:
+                self.db.update_archive_perceptual_hashes_batch(updates)
+
+            processed += len(chunk)
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        stage="backfill_phash",
+                        processed_count=processed,
+                        total_count=total_targets,
+                        current_item=chunk[-1][0],
+                        message=f"Backfilling perceptual hashes ({processed}/{total_targets}).",
+                    )
+                )
+
+        needs_date_root = self.config.needs_date_dir
+        for chunk_start in range(0, len(missing_nd), _INDEX_CHUNK_SIZE):
+            nd_chunk = missing_nd[chunk_start : chunk_start + _INDEX_CHUNK_SIZE]
+            nd_self: list[tuple[str, Path]] = []
+            nd_raw: list[tuple[str, Path]] = []
+            for row in nd_chunk:
+                cur_p = Path(row.current_path)
+                ext = cur_p.suffix.lower()
+                if not is_safe_regular_file(cur_p, needs_date_root):
+                    continue
+                if ext in RAW_EXTS:
+                    nd_raw.append((row.item_id, cur_p))
+                elif is_pixel_hash_supported(ext):
+                    nd_self.append((row.item_id, cur_p))
+
+            nd_map = decode_phash_batch([p for _id, p in nd_self]) if nd_self else {}
+            nd_updates: list[tuple[int | None, str, str]] = []
+            for item_id, cur_p in nd_self:
+                res = nd_map[cur_p]
+                if isinstance(res, DecodedPhashInfo):
+                    nd_updates.append((uint64_to_int64(res.perceptual_hash_u64), now, item_id))
+            for item_id, cur_p in nd_raw:
+                try:
+                    raw_info = extract_raw_preview_and_phash(cur_p, exiftool=self.exiftool)
+                except VolumeIOError:
+                    raise
+                except CorruptedImageError:
+                    # index_archive stays read-only; Stage 5b/6b isolates NEEDS_DATE.
+                    continue
+                if raw_info is not None:
+                    nd_updates.append((uint64_to_int64(raw_info.perceptual_hash_u64), now, item_id))
+
+            if nd_updates:
+                self.db.update_staging_journal_perceptual_hashes_batch(nd_updates)
+
+            processed += len(nd_chunk)
+            if on_progress is not None:
+                on_progress(
+                    ProgressEvent(
+                        stage="backfill_phash",
+                        processed_count=processed,
+                        total_count=total_targets,
+                        current_item=nd_chunk[-1].current_path,
+                        message=f"Backfilling perceptual hashes ({processed}/{total_targets}).",
+                    )
+                )
+
+        return backfilled_archive, corrupt_logged, marked_unreadable
 
     def _sync_folder_cursors_from_archive(self) -> None:
         max_seq_by_key: dict[str, int] = defaultdict(int)
@@ -512,6 +692,7 @@ class PhotoLibraryCore:
     ) -> DryRunPlan:
         """Acquire .agent.lock, reconcile, validate NeedsDate resolution, and emit DryRunPlan."""
         effective_cfg = self._effective_config(batch_tz)
+        validate_needs_date_resolution_args(resolution)
         with self.guardrails.acquire_flock():
             self.reconciler.reconcile_all()
             batch = filter_needs_date_items(self.db, selection)

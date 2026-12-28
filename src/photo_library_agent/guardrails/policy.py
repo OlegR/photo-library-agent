@@ -78,6 +78,8 @@ class GuardrailsPolicy:
         ):
             if root.is_symlink():
                 raise PolicyError(f"{label} must not be a symlink: {root}")
+            if root.exists() and not root.is_dir():
+                raise PolicyError(f"{label} must be a directory, not a file: {root}")
         for forbidden_sub in ("_inbox", "_needs_date", "_review", ".tmp_staging"):
             sub_abs = Path(os.path.abspath(staging_root)) / forbidden_sub
             if sub_abs.is_symlink():

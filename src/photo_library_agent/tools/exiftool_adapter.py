@@ -17,6 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from photo_library_agent.errors import ExternalToolError, VolumeIOError
+from photo_library_agent.tools._proc import (
+    VOLUME_IO_ERRNOS,
+    BoundedSubprocessOutputLimitError,
+    BoundedSubprocessTimeoutError,
+    run_bounded_subprocess,
+)
 from photo_library_agent.tools.magic_bytes import RAW_EXTS, VIDEO_LEGACY_EXTS
 
 
@@ -498,6 +504,10 @@ class ExifToolBatchAdapter:
         try:
             lst = raw_path.lstat()
         except OSError as exc:
+            if exc.errno in VOLUME_IO_ERRNOS:
+                raise ExifToolSystemIOError(
+                    f"Volume I/O stating RAW file {raw_path}: {exc}"
+                ) from exc
             raise ExifToolCorruptedFileError(f"Unreadable RAW file {raw_path}: {exc}") from exc
         if _stat.S_ISLNK(lst.st_mode) or not _stat.S_ISREG(lst.st_mode):
             raise ExifToolCorruptedFileError(
@@ -506,15 +516,20 @@ class ExifToolBatchAdapter:
         abs_path = _canonicalize_for_execve(raw_path)
         for tag in ("-PreviewImage", "-JpgFromRaw"):
             try:
-                proc = subprocess.run(
+                proc = run_bounded_subprocess(
                     [self.executable, "-b", tag, abs_path],
-                    capture_output=True,
-                    timeout=self.chunk_timeout_sec,
-                    check=False,
+                    timeout_sec=self.chunk_timeout_sec,
+                    max_stdout_bytes=MAX_EXIFTOOL_OUTPUT_BYTES,
                 )
-            except subprocess.TimeoutExpired as exc:
+            except VolumeIOError as exc:
+                raise ExifToolSystemIOError(str(exc)) from exc
+            except BoundedSubprocessTimeoutError as exc:
                 raise ExifToolCorruptedFileError(
                     f"ExifTool timed out extracting preview for {raw_path}"
+                ) from exc
+            except BoundedSubprocessOutputLimitError as exc:
+                raise ExifToolCorruptedFileError(
+                    f"Extracted preview exceeded {MAX_EXIFTOOL_OUTPUT_BYTES} byte limit: {raw_path}"
                 ) from exc
             except OSError as exc:
                 raise ExternalToolError(f"Failed executing {self.executable}: {exc}") from exc
@@ -525,10 +540,6 @@ class ExifToolBatchAdapter:
                 raise err
             if isinstance(err, ExifToolCorruptedFileError):
                 raise err
-            if len(proc.stdout) > MAX_EXIFTOOL_OUTPUT_BYTES:
-                raise ExifToolCorruptedFileError(
-                    f"Extracted preview exceeded {MAX_EXIFTOOL_OUTPUT_BYTES} byte limit: {raw_path}"
-                )
             if proc.stdout:
                 return proc.stdout
         return None
