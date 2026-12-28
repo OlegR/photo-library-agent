@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 import unicodedata
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+_ANSI_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)")
 
 
 def normalize_nfc(value: str) -> str:
@@ -17,6 +21,39 @@ def normalize_nfc(value: str) -> str:
 def normalize_nfc_casefold(value: str) -> str:
     """Normalize string to Unicode NFC + casefold for case-insensitive path comparisons."""
     return unicodedata.normalize("NFC", value).casefold()
+
+
+def sanitize_untrusted_text(value: str, *, max_len: int = 80) -> str:
+    """Strip C0/C1/bidi control characters, normalize whitespace, and bound length."""
+    if not value:
+        return ""
+    nfc = unicodedata.normalize("NFC", value)
+    cleaned = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in nfc)
+    collapsed = " ".join(cleaned.split())
+    return collapsed[:max_len]
+
+
+def sanitize_terminal_text(
+    value: object,
+    *,
+    multiline: bool = False,
+    max_len: int = 512,
+) -> str:
+    """Strip ANSI CSI/OSC sequences and C0/C1/bidi controls for safe terminal rendering."""
+    no_ansi = _ANSI_ESC_RE.sub("", str(value))
+    if not multiline:
+        return sanitize_untrusted_text(no_ansi, max_len=max_len)
+    nfc = unicodedata.normalize("NFC", no_ansi)
+    cleaned = "".join(
+        ch if ch in ("\n", "\t") or not unicodedata.category(ch).startswith("C") else " "
+        for ch in nfc
+    )
+    return cleaned[:max_len]
+
+
+def safe_json_dumps(data: Any) -> str:
+    """Serialize JSON escaping angle brackets so metadata cannot break XML/chat fences."""
+    return json.dumps(data, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def is_os_junk(filename: str) -> bool:
@@ -469,15 +506,26 @@ class PreferenceSnapshot(BaseModel):
     records: list[PreferenceRecord] = Field(default_factory=list)
 
 
+class PreferenceChangeItem(BaseModel):
+    """Single key before/after threshold delta inside PendingPreferenceChange."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: PreferenceKey
+    previous_value: float
+    proposed_value: float
+
+
 class PendingPreferenceChange(BaseModel):
     """Confirmation-gated preference mutation proposal (DEC-050)."""
 
     model_config = ConfigDict(frozen=True)
 
     proposal_token: str
-    key: PreferenceKey
-    previous_value: float
-    proposed_value: float
+    key: PreferenceKey | Literal["all"]
+    previous_value: float | None = None
+    proposed_value: float | None = None
     reset: bool = False
+    changes: list[PreferenceChangeItem] = Field(default_factory=list)
     created_at: datetime
     expires_at: datetime

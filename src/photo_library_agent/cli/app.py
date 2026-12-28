@@ -11,8 +11,10 @@ from typing import Annotated
 import typer
 from pydantic import BaseModel, ValidationError
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
+from photo_library_agent.agent import AgentExecutor
 from photo_library_agent.config import (
     ConfigShowReport,
     SetupResult,
@@ -33,6 +35,10 @@ from photo_library_agent.contracts import (
     NeedsDateBatch,
     NeedsDateFilter,
     NeedsDateResolution,
+    PendingPreferenceChange,
+    PreferenceSnapshot,
+    ProgressEvent,
+    sanitize_terminal_text,
 )
 from photo_library_agent.core import PhotoLibraryCore
 from photo_library_agent.errors import (
@@ -43,7 +49,7 @@ from photo_library_agent.errors import (
     PolicyError,
     VolumeIOError,
 )
-from photo_library_agent.guardrails import GuardrailsPolicy
+from photo_library_agent.guardrails import CLAMP_BOUNDS, DEFAULT_PREFERENCES, GuardrailsPolicy
 
 app = typer.Typer(
     name="photo-agent",
@@ -60,8 +66,14 @@ config_app = typer.Typer(
     help="Inspect resolved workspace configuration.",
     no_args_is_help=True,
 )
+prefs_app = typer.Typer(
+    name="prefs",
+    help="Inspect, update, or reset M1.2 threshold preferences.",
+    no_args_is_help=True,
+)
 app.add_typer(needs_date_app, name="needs-date")
 app.add_typer(config_app, name="config")
+app.add_typer(prefs_app, name="prefs")
 
 _stdout_console = Console()
 _stderr_console = Console(stderr=True)
@@ -130,8 +142,14 @@ def _emit_json(model: BaseModel) -> None:
     typer.echo(model.model_dump_json(indent=2))
 
 
+def _safe_rich(value: object, *, multiline: bool = False, max_len: int = 512) -> str:
+    return markup_escape(sanitize_terminal_text(value, multiline=multiline, max_len=max_len))
+
+
 def _print_plan_summary(plan: DryRunPlan) -> None:
-    table = Table(title=f"DryRunPlan ({plan.mode}) - token: {plan.plan_token}")
+    table = Table(
+        title=f"DryRunPlan ({_safe_rich(plan.mode)}) - token: {_safe_rich(plan.plan_token)}"
+    )
     table.add_column("Category", style="cyan")
     table.add_column("Count", justify="right", style="bold")
     table.add_row("Source Scope Files", str(len(plan.source_scope)))
@@ -143,12 +161,15 @@ def _print_plan_summary(plan: DryRunPlan) -> None:
     _stdout_console.print(table)
     for action in plan.all_actions[:20]:
         _stdout_console.print(
-            f"  [dim]{action.planned_action}[/dim] {action.current_path} -> {action.target_path}"
+            f"  [dim]{_safe_rich(action.planned_action)}[/dim] "
+            f"{_safe_rich(action.current_path)} -> {_safe_rich(action.target_path)}"
         )
     if len(plan.all_actions) > 20:
         _stdout_console.print(f"  ... ({len(plan.all_actions) - 20} more actions)")
     for warning in plan.warnings:
-        _stdout_console.print(f"[yellow]WARNING [{warning.code}]:[/yellow] {warning.message}")
+        _stdout_console.print(
+            f"[yellow]WARNING [{_safe_rich(warning.code)}]:[/yellow] {_safe_rich(warning.message)}"
+        )
 
 
 def _format_candidate_hints(hints: dict[str, object]) -> str:
@@ -180,20 +201,23 @@ def _print_needs_date_batch(batch: NeedsDateBatch) -> None:
                 if item.original_inbox_folder and item.original_inbox_folder != "."
                 else file_name
             )
-            reasons = ", ".join(item.anomaly_reasons) or "-"
+            reasons = _safe_rich(", ".join(item.anomaly_reasons) or "-")
             meta_parts: list[str] = [f"[yellow]{reasons}[/yellow]"]
             if item.camera:
-                meta_parts.append(f"camera={item.camera}")
+                meta_parts.append(f"camera={_safe_rich(item.camera)}")
             if item.current_timestamp:
-                meta_parts.append(f"date={item.current_timestamp}")
+                meta_parts.append(f"date={_safe_rich(item.current_timestamp)}")
             hints_str = _format_candidate_hints(item.candidate_hints)
             if hints_str != "-":
-                meta_parts.append(hints_str)
+                meta_parts.append(_safe_rich(hints_str))
             _stdout_console.print(
-                f"  [dim]{idx}.[/dim] [bold]{display_file}[/bold]  |  " + "  |  ".join(meta_parts),
+                f"  [dim]{idx}.[/dim] [bold]{_safe_rich(display_file)}[/bold]  |  "
+                + "  |  ".join(meta_parts),
                 soft_wrap=True,
             )
-            _stdout_console.print(f"     [cyan]id:[/cyan] {item.item_id}", soft_wrap=True)
+            _stdout_console.print(
+                f"     [cyan]id:[/cyan] {_safe_rich(item.item_id)}", soft_wrap=True
+            )
     _stdout_console.print(f"Found {len(batch.items)} items in _needs_date/.")
 
 
@@ -231,7 +255,9 @@ def _handle_error(exc: Exception, json_mode: bool) -> int:
             err=True,
         )
     else:
-        _stderr_console.print(f"[red]{type(exc).__name__}:[/red] {exc}")
+        _stderr_console.print(
+            f"[red]{_safe_rich(type(exc).__name__)}:[/red] {_safe_rich(exc, max_len=400)}"
+        )
     return exit_code
 
 
@@ -736,3 +762,191 @@ def needs_date_resolve_cmd(
             _confirm_and_execute_plan(core, plan, yes=yes, json_output=json_output)
     except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+
+def _print_preference_snapshot(snap: PreferenceSnapshot) -> None:
+    table = Table(title="M1.2 Preferences (Clamped by Guardrails)")
+    table.add_column("Key", style="cyan")
+    table.add_column("Value", justify="right", style="bold")
+    table.add_column("Default", justify="right")
+    table.add_column("Allowed Range", justify="center")
+    table.add_column("Updated By", style="dim")
+
+    rec_map = {rec.key: rec for rec in snap.records}
+    for key, (lo, hi) in CLAMP_BOUNDS.items():
+        rec = rec_map.get(key)
+        table.add_row(
+            key,
+            f"{float(getattr(snap, key)):.4g}",
+            f"{float(DEFAULT_PREFERENCES[key]):.4g}",
+            f"[{lo}, {hi}]",
+            rec.updated_by if rec else "default",
+        )
+    _stdout_console.print(table)
+
+
+@prefs_app.command("show")
+def prefs_show_cmd(
+    ctx: typer.Context,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Display resolved M1.2 threshold preferences."""
+    try:
+        with _build_core(ctx) as core:
+            snap = core.get_preferences()
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+    if json_output:
+        _emit_json(snap)
+    else:
+        _print_preference_snapshot(snap)
+
+
+@prefs_app.command("set")
+def prefs_set_cmd(
+    ctx: typer.Context,
+    key: Annotated[str, typer.Argument(help="Preference threshold key.")],
+    value: Annotated[float, typer.Argument(help="Numeric threshold within Guardrails bounds.")],
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Set one M1.2 preference threshold (fails fast with PolicyError if out of bounds)."""
+    try:
+        GuardrailsPolicy.validate_preference_write(key, value)
+        with _build_core(ctx) as core:
+            proposal = core.propose_preference_change(key=key, value=value, reset=False)
+            snap = core.commit_preference_change(proposal.proposal_token, actor="cli")
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+    if json_output:
+        _emit_json(snap)
+    else:
+        _stdout_console.print(f"Updated {proposal.key} -> {proposal.proposed_value}.")
+        _print_preference_snapshot(snap)
+
+
+@prefs_app.command("reset")
+def prefs_reset_cmd(
+    ctx: typer.Context,
+    key: Annotated[str | None, typer.Argument(help="Preference key to reset.")] = None,
+    all_keys: Annotated[
+        bool, typer.Option("--all", help="Reset all preferences back to defaults.")
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Reset one preference key or --all keys back to defaults."""
+    try:
+        if all_keys and key is not None:
+            raise PolicyError("Cannot specify both <key> and --all.")
+        if not all_keys and key is None:
+            raise PolicyError("Specify <key> or --all.")
+        if not all_keys and key is not None:
+            GuardrailsPolicy.validate_preference_key(key)
+        target_key = "all" if all_keys else (key or "")
+        with _build_core(ctx) as core:
+            proposal = core.propose_preference_change(key=target_key, value=None, reset=True)
+            snap = core.commit_preference_change(proposal.proposal_token, actor="cli")
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+    if json_output:
+        _emit_json(snap)
+    else:
+        label = "all preferences" if all_keys else target_key
+        _stdout_console.print(f"Reset {label} to defaults.")
+        _print_preference_snapshot(snap)
+
+
+def _confirm_agent_plan(plan: DryRunPlan) -> bool:
+    _print_plan_summary(plan)
+    try:
+        return bool(typer.confirm("Execute this DryRunPlan?", default=False))
+    except (typer.Abort, EOFError):
+        return False
+
+
+def _confirm_agent_preference(proposal: PendingPreferenceChange) -> bool:
+    table = Table(title=f"Pending Preference {'Reset' if proposal.reset else 'Update'}")
+    table.add_column("Key", style="cyan")
+    table.add_column("Current", justify="right")
+    table.add_column("Proposed", justify="right", style="bold")
+    for ch in proposal.changes:
+        table.add_row(ch.key, f"{ch.previous_value:.4g}", f"{ch.proposed_value:.4g}")
+    _stdout_console.print(table)
+    try:
+        return bool(typer.confirm("Commit this preference change?", default=False))
+    except (typer.Abort, EOFError):
+        return False
+
+
+def _emit_agent_progress(event: ProgressEvent) -> None:
+    _stderr_console.print(f"[dim][{_safe_rich(event.stage)}][/dim] {_safe_rich(event.message)}")
+
+
+@app.command("chat")
+def chat_cmd(
+    ctx: typer.Context,
+    tz: Annotated[str | None, typer.Option("--tz", help="Batch timezone (+02:00 or IANA).")] = None,
+    model: Annotated[
+        str | None, typer.Option("--model", help="Override local Ollama VLM/LLM model name.")
+    ] = None,
+) -> None:
+    """Interactive M1.2 natural-language ReAct assistant session (ADR-005 loopback Ollama)."""
+    try:
+        opts = _get_cli_options(ctx)
+        resolution = _resolve_workspace(ctx, tz=tz)
+        if resolution.legacy_sandbox_db_warning and not opts.warned_legacy_db:
+            _stderr_console.print(
+                f"[yellow]WARNING:[/yellow] {resolution.legacy_sandbox_db_warning}"
+            )
+            opts.warned_legacy_db = True
+
+        cfg = resolution.config
+        if model is not None:
+            cleaned_model = model.strip()
+            if not cleaned_model:
+                raise PolicyError("--model must not be empty.")
+            cfg = cfg.model_copy(update={"vlm_model": cleaned_model, "vlm_enabled": True})
+        if not cfg.vlm_enabled:
+            raise PolicyError("Chat mode requires local Ollama enabled (PLA_VLM_ENABLED=1).")
+
+        with PhotoLibraryCore(cfg) as core:
+            executor = AgentExecutor(
+                core,
+                confirm_plan=_confirm_agent_plan,
+                confirm_preference=_confirm_agent_preference,
+                on_progress=_emit_agent_progress,
+            )
+            _stdout_console.print(
+                f"[bold]Photo Library Agent Chat[/bold] (model={cfg.vlm_model}, "
+                f"url={cfg.vlm_base_url}). Type 'exit' or 'quit' to leave."
+            )
+            try:
+                while True:
+                    try:
+                        user_line = typer.prompt("you")
+                    except (typer.Abort, EOFError):
+                        break
+                    trimmed = user_line.strip()
+                    if not trimmed:
+                        continue
+                    if trimmed.lower() in {"exit", "quit", ":q"}:
+                        break
+                    try:
+                        turn = executor.run_turn(trimmed)
+                    except _CLI_HANDLED_ERRORS as exc:
+                        _handle_error(exc, json_mode=False)
+                        continue
+                    if turn.reply:
+                        safe_reply = _safe_rich(turn.reply, multiline=True, max_len=4096)
+                        _stdout_console.print(f"[green]agent:[/green] {safe_reply}")
+                    elif turn.reached_max_steps:
+                        _stdout_console.print(
+                            "[yellow]Reached maximum tool steps for this turn "
+                            "without a summary.[/yellow]"
+                        )
+            finally:
+                executor.unload_model()
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_mode=False)) from exc

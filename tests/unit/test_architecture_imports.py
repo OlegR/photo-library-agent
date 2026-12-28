@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from photo_library_agent.agent.tools import AGENT_TOOL_SCHEMAS, ALLOWED_AGENT_TOOLS
 from photo_library_agent.cli.app import app
 from photo_library_agent.tools.exiftool_adapter import (
     ExifToolBatchAdapter,
@@ -54,41 +55,86 @@ def _collect_call_methods(py_file: Path) -> tuple[set[tuple[str, str]], set[str]
     return named_calls, attr_methods
 
 
-def test_cli_import_boundary() -> None:
-    """CLI must communicate strictly via PhotoLibraryCore & Guardrails/Errors (ADR-003)."""
-    forbidden_prefixes = (
-        "os",
-        "sqlite3",
-        "subprocess",
-        "shutil",
-        "photo_library_agent.db",
-        "photo_library_agent.tools",
-        "photo_library_agent.pipeline",
-    )
+def _assert_ui_or_agent_boundary(
+    py_files: list[Path],
+    *,
+    layer_label: str,
+    forbidden_prefixes: tuple[str, ...],
+) -> None:
+    """Assert UI/Agent layer uses only Core/Guardrails and performs zero FS writes."""
     forbidden_os_calls = {("os", "unlink"), ("os", "remove"), ("os", "replace"), ("os", "link")}
     forbidden_methods = {"unlink", "rmdir", "replace", "rename", "write_bytes", "write_text"}
 
-    cli_files = sorted((PKG_ROOT / "cli").glob("*.py"))
-    assert cli_files
-    for py_file in cli_files:
+    assert py_files, f"No python files found for {layer_label}"
+    for py_file in py_files:
         imports, imported_names = _collect_imports(py_file)
         for imp in imports:
             for prefix in forbidden_prefixes:
                 assert not (imp == prefix or imp.startswith(f"{prefix}.")), (
-                    f"{py_file.name} illegally imports {imp}"
+                    f"{layer_label}/{py_file.name} illegally imports {imp}"
                 )
         for mod, name in imported_names:
             for prefix in forbidden_prefixes:
                 assert not (mod == prefix or mod.startswith(f"{prefix}.")), (
-                    f"{py_file.name} illegally imports {name} from {mod}"
+                    f"{layer_label}/{py_file.name} illegally imports {name} from {mod}"
                 )
         named_calls, attr_methods = _collect_call_methods(py_file)
         overlap = named_calls & forbidden_os_calls
-        assert not overlap, f"{py_file.name} illegally calls OS mutation primitive: {overlap}"
+        assert not overlap, (
+            f"{layer_label}/{py_file.name} illegally calls OS mutation primitive: {overlap}"
+        )
         method_overlap = attr_methods & forbidden_methods
         assert not method_overlap, (
-            f"{py_file.name} illegally invokes mutating FS method(s): {method_overlap}"
+            f"{layer_label}/{py_file.name} illegally invokes mutating FS method(s): "
+            f"{method_overlap}"
         )
+
+
+def test_cli_import_boundary() -> None:
+    """CLI must communicate strictly via PhotoLibraryCore, Agent & Guardrails/Errors (ADR-003)."""
+    _assert_ui_or_agent_boundary(
+        sorted((PKG_ROOT / "cli").glob("*.py")),
+        layer_label="cli",
+        forbidden_prefixes=(
+            "os",
+            "sqlite3",
+            "subprocess",
+            "shutil",
+            "photo_library_agent.db",
+            "photo_library_agent.tools",
+            "photo_library_agent.pipeline",
+        ),
+    )
+
+
+def test_agent_import_boundary_and_zero_delete_tools() -> None:
+    """M1.2 agent/ must touch only Core, Contracts, Errors, Guardrails & LocalModelProvider."""
+    _assert_ui_or_agent_boundary(
+        sorted((PKG_ROOT / "agent").glob("*.py")),
+        layer_label="agent",
+        forbidden_prefixes=(
+            "os",
+            "sqlite3",
+            "subprocess",
+            "shutil",
+            "photo_library_agent.cli",
+            "photo_library_agent.db",
+            "photo_library_agent.pipeline",
+            "photo_library_agent.tools.fs_tx",
+            "photo_library_agent.tools.exiftool_adapter",
+            "photo_library_agent.tools.media_decoder",
+            "photo_library_agent.tools.magic_bytes",
+            "photo_library_agent.tools.video_adapter",
+            "photo_library_agent.tools._proc",
+        ),
+    )
+    forbidden_tool_verbs = ("delete", "unlink", "remove", "rm", "shell", "exec_cmd", "rmdir")
+    for tool_name in ALLOWED_AGENT_TOOLS:
+        for verb in forbidden_tool_verbs:
+            assert verb not in tool_name.lower(), (
+                f"Forbidden delete/shell tool exposed: {tool_name}"
+            )
+    assert len(AGENT_TOOL_SCHEMAS) == len(ALLOWED_AGENT_TOOLS) == 8
 
 
 def test_layered_dependency_dag() -> None:
@@ -99,6 +145,7 @@ def test_layered_dependency_dag() -> None:
             assert not imp.startswith(
                 (
                     "photo_library_agent.cli",
+                    "photo_library_agent.agent",
                     "photo_library_agent.core",
                     "photo_library_agent.guardrails",
                     "photo_library_agent.pipeline",
@@ -112,6 +159,7 @@ def test_layered_dependency_dag() -> None:
             assert not imp.startswith(
                 (
                     "photo_library_agent.cli",
+                    "photo_library_agent.agent",
                     "photo_library_agent.core",
                     "photo_library_agent.guardrails",
                     "photo_library_agent.pipeline",
@@ -125,6 +173,7 @@ def test_layered_dependency_dag() -> None:
             assert not imp.startswith(
                 (
                     "photo_library_agent.cli",
+                    "photo_library_agent.agent",
                     "photo_library_agent.core",
                     "photo_library_agent.pipeline",
                     "photo_library_agent.tools",
@@ -137,6 +186,7 @@ def test_layered_dependency_dag() -> None:
             assert not imp.startswith(
                 (
                     "photo_library_agent.cli",
+                    "photo_library_agent.agent",
                     "photo_library_agent.core",
                 )
             ), f"pipeline/{py_file.name} violates layer boundary importing {imp}"
@@ -169,22 +219,20 @@ def test_readonly_archive_fs_exposes_zero_mutating_methods() -> None:
             )
 
 
-def test_no_future_m12_stage_stubs_in_stage2() -> None:
-    """Verify Stage 2 enables intelligence modules while blocking unbuilt Stage 3-4 stubs."""
-    forbidden_paths = [
-        PKG_ROOT / "agent",
-        REPO_ROOT / "scripts" / "run_evals.py",
-    ]
-    for path in forbidden_paths:
-        assert not path.exists(), f"Future M1.2 Stage 3-4 stub must not exist yet: {path}"
+def test_stage3_agent_prefs_and_remaining_stage4_boundary() -> None:
+    """Verify Stage 3 enables agent/ and prefs/chat CLI while keeping Stage 4 eval script absent."""
+    assert not (REPO_ROOT / "scripts" / "run_evals.py").exists()
 
-    required_stage2 = [
+    required_stage3 = [
         PKG_ROOT / "tools" / "vlm_provider.py",
         PKG_ROOT / "pipeline" / "stage6_variants_bursts.py",
         PKG_ROOT / "pipeline" / "stage7_quality.py",
+        PKG_ROOT / "agent" / "__init__.py",
+        PKG_ROOT / "agent" / "tools.py",
+        PKG_ROOT / "agent" / "executor.py",
     ]
-    for path in required_stage2:
-        assert path.exists(), f"Expected Stage 2 module missing: {path}"
+    for path in required_stage3:
+        assert path.exists(), f"Expected Stage 3 module missing: {path}"
 
     schema_text = (PKG_ROOT / "db" / "schema.py").read_text(encoding="utf-8")
     assert "preference_memory" in schema_text
@@ -197,8 +245,8 @@ def test_no_future_m12_stage_stubs_in_stage2() -> None:
         for cmd in app.registered_commands
     }
     group_names = {grp.name or "" for grp in app.registered_groups}
-    assert "prefs" not in cmd_names and "prefs" not in group_names
-    assert "chat" not in cmd_names
+    assert "prefs" in group_names
+    assert "chat" in cmd_names
 
 
 def test_exiftool_blocks_direct_write_on_non_mutated_media(tmp_path: Path) -> None:

@@ -60,8 +60,6 @@ CLAMP_BOUNDS: dict[PreferenceKey, tuple[float, float]] = {
     "burst_similarity_threshold": (0.82, 0.97),
 }
 
-_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
-
 _VOLUME_IO_ERRNOS = frozenset(
     {
         errno.ENOSPC,
