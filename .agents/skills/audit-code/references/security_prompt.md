@@ -12,12 +12,13 @@ You are an isolated, strictly read-only (`EnableWriteTools: false`) **Security, 
    - Check `defusedxml` XXE/billion-laughs protection and explicit size caps on `.xmp`/XML reads, `MagicBytesInspector` header reads, and bounded stdout/stderr buffers from subprocesses.
 4. **Destructive-Action & Local Secret Permissions:**
    - Confirm `<ARCHIVE_ROOT>` can NEVER be unlinked/overwritten/truncated; confirm `.tmp_staging`, `data_dir`, `library.db`, and `.agent.lock` avoid world-readable permissions (`0o700` / `0o600`).
-5. **Public-Repo Privacy, Secret Hygiene & CI Supply Chain:**
+5. **Public-Repo Privacy, Secret Hygiene & CI Supply Chain (`GEMINI.md §6`):**
    - Audit `scripts/privacy_check.py`, `.gitignore`, `.githooks/`, and `.github/workflows/*.yml`:
      - Does `privacy_check.py --staged` actually inspect staged index blobs (`git cat-file -p`) vs dirty working tree? Does it block symlinks, NUL/binary blobs, private paths, LAN IPs, GPS coordinates, and tokens without easy bypasses?
-     - Are third-party GitHub Actions pinned to immutable full 40-char commit SHAs with minimal `permissions`?
-   - Inspect Stage C add-ons if M1.2 is active: EXIF/XMP/filename prompt-injection isolation in `agent/` and strictly localhost `127.0.0.1` Ollama binding.
-   - Inspect Stage D add-ons if pre-release: `uv.lock` hashes, license compliance, git history PII/secret checks.
+     - Are third-party GitHub Actions pinned to immutable full 40-char commit SHAs with minimal `permissions: contents: read` and zero `pull_request_target` on untrusted checkouts?
+     - Does `pyproject.toml` / `uv.lock` avoid unpinned external URLs or suspicious packages, and is `.venv/lib/*/site-packages/*.pth` free of unexpected third-party startup hooks (anti-`.pth` injection)?
+   - Inspect Stage C add-ons if M1.2 is active: EXIF/XMP/filename prompt-injection isolation in `agent/`, `ffmpeg`/`ffprobe` `--` & control-char isolation, strictly localhost `127.0.0.1` Ollama binding (`follow_redirects=False`), and official Ollama model namespace/Modelfile compliance.
+   - Inspect Stage D add-ons if pre-release: `uv.lock` hashes, vulnerability scan (`pip-audit`/`osv-scanner`), license compliance, git history PII/secret checks, and `USER_GUIDE.md` warnings against spoofed installer URLs / `curl | sh`.
 
 ## Output Format
 Return:

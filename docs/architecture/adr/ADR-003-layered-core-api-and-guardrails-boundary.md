@@ -30,7 +30,7 @@ Key architectural constraints:
      - **Scoped Capability Proxy & Zero-Delete Tools:** `ReadOnlyArchiveFS` exposes strictly read-only operations inside `<ARCHIVE_ROOT>`; `StagingTxManager` & `CrashReconcileService` are the ONLY components invoking `AtomicFS` (`os.link`/`os.unlink`/`os.makedirs`, never overwriting per `DEC-037`, plus `DEC-044` post-batch OS junk/empty `_inbox/` subdir cleanup).
      - **M1.2 Preference Memory Clamps (`DEC-036`, `DEC-042`, `DEC-050`):** Enforces `CLAMP_BOUNDS` synchronously on write (`PolicyError`) + defensive clamp on DB read, and gates Agent mutations (`set_preference`/`reset_preference`) behind explicit user confirmation (`PendingPreferenceChange`).
 3. **CLI Framework — `Typer` (`rich` output + `--json` mode):**
-   - M1.1 implements `index`, `ingest`, `apply`, `needs-date list/resolve`, and `reconcile`; M1.2 adds `prefs show/set/reset` and `chat`. Supports `--json` machine-readable output across all commands.
+   - M1.1 implements `index`, `ingest`, `apply`, `needs-date list/resolve`, and `reconcile`; M1.2 adds `setup`, `config show`, primary `--library`/`--incoming` flags (retaining `--archive-root`/`--staging-root` aliases) + auto-derived OS app-data `<DATA_ROOT>` + fail-fast `PolicyError` when unconfigured (`CR-002` / `DEC-055`), `--use-mtime` (`CR-001`), `prefs show/set/reset`, and `chat`. Supports `--json` machine-readable output across all commands.
 
 ---
 

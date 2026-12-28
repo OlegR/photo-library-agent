@@ -31,9 +31,9 @@ flowchart LR
     end
 
     subgraph STORAGE["Local Storage & Sync Contours (APFS)"]
-        DB["SQLite WAL DB (DATA_ROOT/library.db, ~32 MB cache)"]
-        STG["STAGING_ROOT Unsynced (_inbox, _needs_date, _review, .tmp_staging, .agent.lock)"]
-        ARCH["ARCHIVE_ROOT Synced (Read-Only index + non-overwriting Stage 8 commit)"]
+        DB["SQLite WAL DB (auto OS app-data DATA_ROOT/library.db or --data-dir, ~32 MB cache)"]
+        STG["STAGING_ROOT / --incoming Unsynced (_inbox, _needs_date, _review, .tmp_staging, .agent.lock)"]
+        ARCH["ARCHIVE_ROOT / --library Synced (Read-Only index + non-overwriting Stage 8 commit)"]
     end
 
     USER -->|"CLI commands / confirmation"| UI
@@ -68,9 +68,10 @@ flowchart LR
     subgraph SYS["Photo Library Organizer Agent - System Boundary"]
         direction LR
         subgraph ENTRY["Primary User Goals"]
+            UC_CFG(["Setup Profile & Auto data_dir CR-002"])
             UC_IDX(["UC-10: Index Archive Read-Only"])
             UC_ING(["UC-01: Ingest _inbox Batch"])
-            UC_TRI(["UC-07/09: Resolve _needs_date Triage"])
+            UC_TRI(["UC-07/09: Resolve _needs_date Triage incl. --use-mtime"])
             UC_REC(["UC-11: Crash-Reconcile Batch"])
             UC_PRF(["UC-13: Tune & Reset Thresholds"])
         end
@@ -93,6 +94,7 @@ flowchart LR
         end
     end
 
+    OWNER --> UC_CFG
     OWNER --> UC_IDX
     OWNER --> UC_ING
     OWNER --> UC_TRI
@@ -200,13 +202,16 @@ flowchart TD
 ```mermaid
 classDiagram
     class TyperCLI {
+        +setup_CR002(library, incoming)
+        +config_show_CR002()
         +reconcile()
         +index() "[M1.2: --backfill-phash]"
         +ingest(tz, yes, json)
         +apply(plan_token)
         +needs_date_list(filter)
-        +needs_date_resolve(filter, action)
+        +needs_date_resolve(filter, action_incl_use_mtime)
         +prefs_set_M12(key, value)
+        +chat_M12()
     }
 
     class AgentExecutor {
@@ -387,6 +392,7 @@ flowchart TD
     S5B -->|"Lost to Archive / _needs_date"| RVAR
     S5B -->|"Surviving Tier 1/2 items"| S6B
     S5A -->|"Clean Dated Item"| S6A["Stage 6a (M1.2): Intra-Batch Bursts (<= 5s, phash >= 0.92)"]
+    S5A -->|"manual_mtime / approx (skip 6a)"| S6B
     S6A --> S6B["Stage 6b (M1.2): Symmetric Global Variants (phash >= 0.90, exempts archived RAW DEC-051)"]
     S6B -->|"Lost to higher-res / Archive"| RVAR
     S6B -->|"Surviving Tier 1/2 items"| RND["_needs_date/ (NeedsDateBatch)"]
@@ -487,7 +493,7 @@ stateDiagram-v2
 erDiagram
     INDEX_METADATA {
         int id PK "Always 1"
-        int schema_version "v1"
+        int schema_version "v1 -> v2 M1.2"
         int index_version "Monotonic counter for StalenessGuard"
         text perceptual_hash_algo_version "phash_dct64_v1"
         text last_scan_at
@@ -507,7 +513,7 @@ erDiagram
         int exif_completeness_score "0 to 5 EXIF quality score"
         text content_identifier "Live Photo link"
         text date_precision "exact, filename_parsed, shifted_clock, day_approx, month_approx, year_approx, legacy_unparsed"
-        text date_source
+        text date_source "incl. manual_mtime in v2"
         text approx_bucket
         text resolved_timestamp
         int counter_seq
