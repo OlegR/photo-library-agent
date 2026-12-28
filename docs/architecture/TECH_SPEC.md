@@ -118,7 +118,7 @@ photo-library-agent/
 │   │   ├── fs_tx.py                   # ReadOnlyArchiveFS, AtomicFS (os.link/unlink, copy_to_staged, .__agent_uuid.partial)
 │   │   ├── video_adapter.py           # [M1.2 only] ffprobe/ffmpeg keyframe extraction
 │   │   └── vlm_provider.py            # [M1.2 only] LocalModelProvider protocol + loopback Ollama adapter
-│   ├── agent/                         # [M1.2 only] ReAct AgentExecutor + confirmation-gated preference tools
+│   ├── agent/                         # [M1.2 only] ReAct AgentExecutor (__init__.py, tools.py, executor.py) + confirmation-gated preference tools
 │   └── cli/
 │       └── app.py                     # Typer CLI commands (--library/--incoming + aliases, setup, config show, M1.2 prefs/chat) & Rich formatters (imports core/contracts/config/errors only)
 ├── scripts/
@@ -146,9 +146,10 @@ All methods accept an optional `on_progress: Callable[[ProgressEvent], None] | N
 - `list_needs_date(filter_criteria: NeedsDateFilter | None = None) -> NeedsDateBatch` — Queries active `NEEDS_DATE` items from `staging_journal`, enriches `candidate_hints` (parent folder name, `mtime`, neighboring cluster timestamps, optional M1.2 VLM caption/date hint).
 - `plan_needs_date_resolution(selection: NeedsDateFilter, resolution: NeedsDateResolution, batch_tz: str | None = None) -> DryRunPlan` — Validates user resolution (`§4.2.1` rules), enforces `DEC-053` isolation (`Stage 2 → 3 → 4 → 5a → 6 [6a → 6b → 6c] → 7 → 7b`), persists `DryRunPlan` with `mode = "NEEDS_DATE_REENTRY"`.
 - `execute_plan(plan_token: str) -> ExecutionResult` — Re-acquires `.agent.lock`, runs `Crash-Reconcile First`, validates `plan_token` (`PENDING`, not expired, atomic transition to `EXECUTING`) + `StalenessGuard` (`source_scope`, `index_version`, target non-existence), executes `Stage 8` atomically (transitioning `dry_run_plans.status` to `CONSUMED` or `ABORTED`), and releases lock.
+- *[M1.2 Only]* `get_pending_dry_run_plan(plan_token: str) -> DryRunPlan | None` — Read-only lookup of a valid `PENDING` non-expired `DryRunPlan` for UI/Agent confirmation previews before `execute_plan`.
 - *[M1.2 Only]* `get_preferences() -> PreferenceSnapshot` — Reads clamped M1.2 thresholds (`ADR-003`).
-- *[M1.2 Only]* `propose_preference_change(key: str, value: float | None, reset: bool = False) -> PendingPreferenceChange` — Validates range synchronously (failing fast with `PolicyError` if outside `CLAMP_BOUNDS`) without writing to SQLite (`DEC-050`).
-- *[M1.2 Only]* `commit_preference_change(proposal_token: str, actor: Literal["cli", "agent_confirmed"]) -> PreferenceSnapshot` — Persists validated change after explicit confirmation.
+- *[M1.2 Only]* `propose_preference_change(key: str, value: float | None = None, reset: bool = False) -> PendingPreferenceChange` — Validates range synchronously (or prepares single/all reset; failing fast with `PolicyError` if outside `CLAMP_BOUNDS`) without writing to SQLite (`DEC-050`).
+- *[M1.2 Only]* `commit_preference_change(proposal_token: str, actor: Literal["cli", "agent_confirmed"]) -> PreferenceSnapshot` — Persists validated change after explicit confirmation (and consumes single-use token).
 
 ### 3.2 DTO Schemas (Aligned with `prd.md §3`)
 
@@ -195,7 +196,7 @@ photo-agent reconcile [--json]
 photo-agent prefs show [--json]                    # [M1.2 only]
 photo-agent prefs set <key> <value> [--json]       # [M1.2 only] (fail-fast PolicyError if out of bounds)
 photo-agent prefs reset [<key> | --all] [--json]   # [M1.2 only]
-photo-agent chat                                   # [M1.2 only] interactive Agent session
+photo-agent chat [--tz +02:00|Europe/Kyiv] [--model MODEL]  # [M1.2 only] interactive Agent session
 ```
 
 **Note on `--yes` vs Safety (`DEC-014`):** `ingest` and `needs-date resolve` **always** generate and print the full `DryRunPlan` summary first (`plan_token`, counts, destinations, `.png`/`.3gp` fallback warnings) before prompting `[y/N]`; `--yes` only skips the interactive stdin prompt in scripted runs after printing `DryRunPlan`, while `photo-agent apply <plan_token>` executes a previously inspected `DryRunPlan` in strict two-step CLI/agent workflows.
@@ -363,8 +364,13 @@ CREATE INDEX IF NOT EXISTS idx_journal_pixel ON staging_journal(pixel_hash) WHER
 --       'manual_approx', 'archive_path').
 --   3. Update index_metadata SET schema_version = 2 WHERE id = 1.
 CREATE TABLE IF NOT EXISTS preference_memory (
-    key TEXT PRIMARY KEY,
-    value REAL NOT NULL,
+    key TEXT PRIMARY KEY CHECK (key IN (
+        'blur_laplacian_threshold',
+        'exposure_clip_ratio',
+        'variant_similarity_threshold',
+        'burst_similarity_threshold'
+    )),
+    value REAL NOT NULL CHECK (typeof(value) IN ('real', 'integer')),
     updated_at TEXT NOT NULL,
     updated_by TEXT NOT NULL CHECK (updated_by IN ('default', 'cli', 'agent_confirmed'))
 );

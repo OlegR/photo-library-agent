@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import re
 import time
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from photo_library_agent.config import RuntimeConfig, parse_timezone_spec
@@ -23,14 +24,17 @@ from photo_library_agent.contracts import (
     NeedsDateBatch,
     NeedsDateFilter,
     NeedsDateResolution,
+    PendingPreferenceChange,
+    PreferenceChangeItem,
     PreferenceSnapshot,
+    PreferenceUpdatedBy,
     ProgressEvent,
     ReconcileReport,
     normalize_nfc,
 )
 from photo_library_agent.db.store import LibraryDB, utc_now_iso
 from photo_library_agent.errors import PolicyError, VolumeIOError
-from photo_library_agent.guardrails.policy import GuardrailsPolicy
+from photo_library_agent.guardrails.policy import DEFAULT_PREFERENCES, GuardrailsPolicy
 from photo_library_agent.pipeline.crash_reconcile import CrashReconcileService
 from photo_library_agent.pipeline.naming import UKRAINIAN_MONTHS, is_safe_regular_file
 from photo_library_agent.pipeline.planner import (
@@ -148,6 +152,7 @@ class PhotoLibraryCore:
         self.archive_fs = ReadOnlyArchiveFS(config.resolved_archive_root)
         self.reconciler = CrashReconcileService(config, self.db)
         self.tx_manager = StagingTxManager(config, self.db, self.exiftool)
+        self._pending_preferences: dict[str, PendingPreferenceChange] = {}
 
     def _unload_vlm_safely(self) -> None:
         """Unload active Ollama model weights before heavy indexing/decoding (ADR-005)."""
@@ -710,6 +715,154 @@ class PhotoLibraryCore:
     def get_preferences(self) -> PreferenceSnapshot:
         """Read resolved M1.2 preferences clamped safely inside Guardrails bounds (ADR-003)."""
         return GuardrailsPolicy.resolve_preference_snapshot(self.db.list_preference_rows())
+
+    def propose_preference_change(
+        self,
+        key: str,
+        value: float | None = None,
+        reset: bool = False,
+    ) -> PendingPreferenceChange:
+        """Validate a preference mutation synchronously without writing SQLite (DEC-050)."""
+        snap = self.get_preferences()
+        now = datetime.now(UTC)
+        expires = now + timedelta(minutes=30)
+        token = f"pref_{uuid.uuid4().hex}"
+
+        if reset:
+            if value is not None:
+                raise PolicyError("Cannot pass a numeric value when reset=True.")
+            if key == "all":
+                changes = [
+                    PreferenceChangeItem(
+                        key=pref_key,
+                        previous_value=float(getattr(snap, pref_key)),
+                        proposed_value=float(default_val),
+                    )
+                    for pref_key, default_val in DEFAULT_PREFERENCES.items()
+                ]
+                proposal = PendingPreferenceChange(
+                    proposal_token=token,
+                    key="all",
+                    previous_value=None,
+                    proposed_value=None,
+                    reset=True,
+                    changes=changes,
+                    created_at=now,
+                    expires_at=expires,
+                )
+            else:
+                typed_key = GuardrailsPolicy.validate_preference_key(key)
+                prev_val = float(getattr(snap, typed_key))
+                def_val = float(DEFAULT_PREFERENCES[typed_key])
+                proposal = PendingPreferenceChange(
+                    proposal_token=token,
+                    key=typed_key,
+                    previous_value=prev_val,
+                    proposed_value=def_val,
+                    reset=True,
+                    changes=[
+                        PreferenceChangeItem(
+                            key=typed_key,
+                            previous_value=prev_val,
+                            proposed_value=def_val,
+                        )
+                    ],
+                    created_at=now,
+                    expires_at=expires,
+                )
+        else:
+            if value is None:
+                raise PolicyError("A numeric value is required when reset=False.")
+            typed_key, validated_val = GuardrailsPolicy.validate_preference_write(key, value)
+            prev_val = float(getattr(snap, typed_key))
+            proposal = PendingPreferenceChange(
+                proposal_token=token,
+                key=typed_key,
+                previous_value=prev_val,
+                proposed_value=validated_val,
+                reset=False,
+                changes=[
+                    PreferenceChangeItem(
+                        key=typed_key,
+                        previous_value=prev_val,
+                        proposed_value=validated_val,
+                    )
+                ],
+                created_at=now,
+                expires_at=expires,
+            )
+
+        # Prune expired proposals cleanly and cap in-memory pending entries.
+        self._pending_preferences = {
+            tok: p for tok, p in self._pending_preferences.items() if p.expires_at > now
+        }
+        while len(self._pending_preferences) >= 128:
+            oldest_tok = next(iter(self._pending_preferences))
+            self._pending_preferences.pop(oldest_tok, None)
+        self._pending_preferences[token] = proposal
+        return proposal
+
+    def cancel_preference_change(self, proposal_token: str) -> None:
+        """Discard a pending preference proposal immediately on user decline (SEC-004)."""
+        self._pending_preferences.pop(proposal_token, None)
+
+    def commit_preference_change(
+        self,
+        proposal_token: str,
+        actor: PreferenceUpdatedBy,
+    ) -> PreferenceSnapshot:
+        """Persist a previously validated preference proposal after confirmation (DEC-050)."""
+        if actor not in {"cli", "agent_confirmed"}:
+            raise PolicyError(f"Unauthorized preference commit actor: {actor!r}.")
+        proposal = self._pending_preferences.get(proposal_token)
+        if proposal is None:
+            raise PolicyError(
+                f"Unknown or already consumed preference proposal token: {proposal_token}"
+            )
+        if datetime.now(UTC) > proposal.expires_at:
+            self._pending_preferences.pop(proposal_token, None)
+            raise PolicyError(f"Preference proposal token {proposal_token} has expired.")
+
+        with self.guardrails.acquire_flock():
+            if proposal.reset:
+                if proposal.key == "all":
+                    self.db.clear_preference_rows()
+                else:
+                    self.db.delete_preference_row(proposal.key)
+            else:
+                if proposal.key == "all" or proposal.proposed_value is None:
+                    raise PolicyError("Invalid non-reset preference proposal state.")
+                typed_key, validated_val = GuardrailsPolicy.validate_preference_write(
+                    proposal.key, proposal.proposed_value
+                )
+                self.db.upsert_preference_row(typed_key, validated_val, updated_by=actor)
+
+            self._pending_preferences.pop(proposal_token, None)
+            return self.get_preferences()
+
+    def get_pending_dry_run_plan(self, plan_token: str) -> DryRunPlan | None:
+        """Read-only lookup of a valid, non-expired, non-drifted PENDING DryRunPlan."""
+        record = self.db.get_dry_run_plan(plan_token)
+        if record is None or record.status != "PENDING":
+            return None
+        try:
+            plan = DryRunPlan.model_validate_json(record.plan_payload_json)
+        except ValueError:
+            return None
+        if (
+            plan.plan_token != record.plan_token
+            or plan.mode != record.mode
+            or plan.index_version != record.index_version
+        ):
+            return None
+        exp = plan.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        if datetime.now(UTC) > exp:
+            return None
+        if self.db.get_index_metadata().index_version != plan.index_version:
+            return None
+        return plan
 
     def plan_needs_date_resolution(
         self,

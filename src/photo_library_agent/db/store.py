@@ -788,7 +788,7 @@ class LibraryDB:
                 PreferenceRecord(
                     key=cast(PreferenceKey, raw_key),
                     value=fval,
-                    updated_at=str(row["updated_at"]),
+                    updated_at=(str(row["updated_at"]) if row["updated_at"] is not None else None),
                     updated_by=updated_by,
                 )
             )

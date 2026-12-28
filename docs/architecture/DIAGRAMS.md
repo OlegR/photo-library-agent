@@ -162,10 +162,12 @@ flowchart TD
     end
 
     CLI --> CORE
+    CLI --> GUARD
     CLI --> ERR
     WEB --> CORE
     CLI --> AGENT
     AGENT --> CORE
+    AGENT --> GUARD
     AGENT --> ERR
     CORE --> GUARD
     CORE --> ERR
@@ -210,15 +212,18 @@ classDiagram
         +apply(plan_token)
         +needs_date_list(filter)
         +needs_date_resolve(filter, action_incl_use_mtime)
-        +prefs_set_M12(key, value)
-        +chat_M12()
+        +prefs_show_M12(json)
+        +prefs_set_M12(key, value, json)
+        +prefs_reset_M12(key_or_all, json)
+        +chat_M12(tz, model)
     }
 
     class AgentExecutor {
         <<OrchestratorM12>>
         -core: PhotoLibraryCore
-        -llm: LocalModelProvider
-        +chat(prompt) Response
+        -model_provider: LocalModelProvider
+        +run_turn(user_message) AgentTurnResult
+        +unload_model() void
     }
 
     class PhotoLibraryCore {
@@ -227,14 +232,18 @@ classDiagram
         -reconciler: CrashReconcileService
         -tx_manager: StagingTxManager
         -db: LibraryDB
+        -vlm_provider: LocalModelProvider?
+        -archive_fs: ReadOnlyArchiveFS
         +reconcile(on_progress) ReconcileReport
         +index_archive(on_progress, backfill_phash) IndexStats
-        +plan_inbox_ingest(tz) DryRunPlan
-        +list_needs_date(filter) NeedsDateBatch
-        +plan_needs_date_resolution(sel, res) DryRunPlan
-        +execute_plan(plan_token) ExecutionResult
+        +plan_inbox_ingest(batch_tz, on_progress) DryRunPlan
+        +list_needs_date(filter, on_progress) NeedsDateBatch
+        +plan_needs_date_resolution(sel, res, batch_tz, on_progress) DryRunPlan
+        +get_pending_dry_run_plan(plan_token) DryRunPlan?
+        +execute_plan(plan_token, on_progress) ExecutionResult
         +get_preferences_M12() PreferenceSnapshot
-        +propose_preference_change_M12(key, val) PendingPreferenceChange
+        +propose_preference_change_M12(key, val, reset) PendingPreferenceChange
+        +cancel_preference_change_M12(proposal_token) void
         +commit_preference_change_M12(token, actor) PreferenceSnapshot
     }
 
@@ -281,19 +290,19 @@ classDiagram
 
     class LocalModelProvider {
         <<StrategyInterfaceM12>>
-        +classify_clutter(img_bytes) ClutterResult
-        +pick_burst_keeper(frames) KeeperResult
-        +assess_framing(img_bytes) FramingResult
-        +classify_day_bucket(img_bytes) BucketResult
-        +chat_with_tools(messages, tools) AgentTurn
+        +classify_clutter(image_jpeg_b64, filename) ClutterClassification
+        +pick_burst_keeper(frames) BurstKeeperChoice
+        +assess_framing(image_jpeg_b64, filename) FramingAssessment
+        +classify_day_bucket(image_jpeg_b64, filename) DayBucketClassification
+        +chat_with_tools(messages, tools) ModelToolTurn
         +unload_model() void
     }
 
     class OllamaModelAdapter {
         <<LoopbackAdapterM12>>
-        -loopback_host: str
-        -shared_vlm_model: str
-        -keep_alive_zero: str
+        -base_url: str
+        -model: str
+        -timeout_sec: float
     }
 
     class ExifToolBatchAdapter {

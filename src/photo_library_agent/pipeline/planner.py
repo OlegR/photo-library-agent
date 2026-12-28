@@ -596,6 +596,12 @@ def filter_needs_date_items(db: LibraryDB, filter_criteria: NeedsDateFilter) -> 
     rows = db.list_staging_journal_by_states(["NEEDS_DATE"])
     matched: list[NeedsDateItem] = []
     id_set = set(filter_criteria.item_ids) if filter_criteria.item_ids is not None else None
+    folder_timestamps: dict[str, set[str]] = {}
+    for row in rows:
+        ts_val = row.resolved_timestamp or row.original_exif_date
+        if ts_val:
+            folder_key = row.original_inbox_folder or "."
+            folder_timestamps.setdefault(folder_key, set()).add(ts_val)
 
     for row in rows:
         if filter_criteria.batch_id and row.needs_date_batch_id != filter_criteria.batch_id:
@@ -633,6 +639,12 @@ def filter_needs_date_items(db: LibraryDB, filter_criteria: NeedsDateFilter) -> 
             hints["filename_timestamp_hint"] = fn_hint.isoformat()
         if row.original_exif_date:
             hints["original_exif_date"] = row.original_exif_date
+        own_ts = row.resolved_timestamp or row.original_exif_date
+        sibling_ts = sorted(
+            ts for ts in folder_timestamps.get(row.original_inbox_folder or ".", ()) if ts != own_ts
+        )
+        if sibling_ts:
+            hints["neighboring_timestamps"] = sibling_ts[:5]
 
         matched.append(
             NeedsDateItem(

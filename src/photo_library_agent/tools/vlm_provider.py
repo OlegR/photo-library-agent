@@ -6,7 +6,6 @@ import contextlib
 import http.client
 import json
 import math
-import unicodedata
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
@@ -20,6 +19,7 @@ from photo_library_agent.config import (
     resolve_loopback_http_target,
     validate_loopback_http_url,
 )
+from photo_library_agent.contracts import safe_json_dumps, sanitize_untrusted_text
 from photo_library_agent.errors import ExternalToolError, PolicyError
 
 _MAX_VLM_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -204,19 +204,14 @@ def _strip_json_fences(raw: str) -> str:
 
 def _sanitize_untrusted_filename(filename: str) -> str:
     """Strip C0/C1/bidi control characters, normalize whitespace, and bound length <= 80."""
-    if not filename:
-        return ""
-    nfc = unicodedata.normalize("NFC", filename)
-    cleaned = "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in nfc)
-    collapsed = " ".join(cleaned.split())
-    return collapsed[:80]
+    return sanitize_untrusted_text(filename, max_len=80)
 
 
 def _build_fenced_metadata_user_text(base_prompt: str, filename: str) -> str:
     safe_name = _sanitize_untrusted_filename(filename)
     if not safe_name:
         return base_prompt
-    meta_json = json.dumps({"filename": safe_name}, ensure_ascii=False)
+    meta_json = safe_json_dumps({"filename": safe_name})
     return f"{base_prompt}\n\n<untrusted_metadata>\n{meta_json}\n</untrusted_metadata>"
 
 
@@ -241,6 +236,7 @@ class OllamaModelAdapter:
         if not math.isfinite(f_timeout) or f_timeout <= 0:
             raise PolicyError("timeout_sec must be a positive finite number.")
         self.timeout_sec = f_timeout
+        self._native_tools_unsupported = False
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
@@ -422,11 +418,100 @@ class OllamaModelAdapter:
             schema_cls=DayBucketClassification,
         )
 
+    @staticmethod
+    def _parse_tool_calls_list(raw_calls: object) -> list[ToolCallRequest]:
+        if raw_calls is None:
+            return []
+        if not isinstance(raw_calls, list):
+            raise VLMProviderError("Model tool_calls field must be a list.")
+        parsed_calls: list[ToolCallRequest] = []
+        for idx, item in enumerate(raw_calls):
+            if not isinstance(item, dict):
+                continue
+            # Handle both native {"function": {"name", "arguments"}} and flat dicts.
+            fn_obj = item.get("function")
+            if isinstance(fn_obj, dict):
+                name_val = fn_obj.get("name")
+                raw_args = fn_obj.get("arguments")
+            else:
+                name_val = item.get("name")
+                raw_args = item.get("arguments")
+            if not isinstance(name_val, str) or not name_val.strip():
+                raise VLMProviderError("Model tool call entry is missing function name string.")
+            if isinstance(raw_args, str):
+                stripped = raw_args.strip()
+                if not stripped:
+                    args_dict: dict[str, Any] = {}
+                else:
+                    try:
+                        parsed_args = json.loads(stripped)
+                    except json.JSONDecodeError as exc:
+                        raise VLMProviderError(
+                            f"Invalid JSON tool arguments from model: {exc}"
+                        ) from exc
+                    if not isinstance(parsed_args, dict):
+                        raise VLMProviderError(
+                            "Tool arguments JSON string must decode to an object."
+                        )
+                    args_dict = parsed_args
+            elif isinstance(raw_args, dict):
+                args_dict = raw_args
+            elif raw_args is None:
+                args_dict = {}
+            else:
+                raise VLMProviderError("Tool arguments must be an object, JSON string, or null.")
+            parsed_calls.append(
+                ToolCallRequest(
+                    call_id=str(item.get("id") or item.get("call_id") or f"call_{idx}"),
+                    name=name_val,
+                    arguments=args_dict,
+                )
+            )
+        return parsed_calls
+
+    @staticmethod
+    def _normalize_fallback_messages(
+        messages: Sequence[dict[str, Any]],
+        extra_system: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Merge system blocks into one leading message and flatten tool history into text."""
+        system_parts: list[str] = []
+        normalized: list[dict[str, Any]] = []
+        for msg in messages:
+            role = str(msg.get("role") or "user")
+            content = "" if msg.get("content") is None else str(msg.get("content"))
+            if role == "system":
+                if content.strip():
+                    system_parts.append(content)
+                continue
+            if role == "assistant" and msg.get("tool_calls"):
+                calls_summary = safe_json_dumps(msg.get("tool_calls"))
+                combined = f"{content}\n[Requested tool calls]: {calls_summary}".strip()
+                normalized.append({"role": "assistant", "content": combined})
+                continue
+            if role == "tool":
+                tname = str(msg.get("tool_name") or msg.get("name") or "tool")
+                normalized.append({"role": "user", "content": f"[Tool result: {tname}] {content}"})
+                continue
+            out_msg: dict[str, Any] = {"role": role, "content": content}
+            if "images" in msg and msg["images"] is not None:
+                out_msg["images"] = msg["images"]
+            normalized.append(out_msg)
+
+        if extra_system:
+            system_parts.append(extra_system)
+        if system_parts:
+            return [{"role": "system", "content": "\n\n".join(system_parts)}, *normalized]
+        return normalized
+
     def chat_with_tools(
         self,
         messages: Sequence[dict[str, Any]],
         tools: Sequence[dict[str, Any]] | None = None,
     ) -> ModelToolTurn:
+        if self._native_tools_unsupported:
+            return self._chat_with_json_tool_fallback(messages, tools)
+
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": list(messages),
@@ -440,64 +525,43 @@ class OllamaModelAdapter:
         except VLMProviderError as exc:
             # Fallback for models without native Ollama `tools` support (e.g. qwen2.5vl/gemma3).
             if tools and "does not support tools" in str(exc).lower():
+                self._native_tools_unsupported = True
                 return self._chat_with_json_tool_fallback(messages, tools)
             raise
         msg = envelope.get("message")
         if not isinstance(msg, dict):
             raise VLMProviderError("Ollama /api/chat response missing message object.")
-        content = str(msg.get("content") or "")
-        raw_calls = msg.get("tool_calls") or []
-        parsed_calls: list[ToolCallRequest] = []
-        if isinstance(raw_calls, list):
-            for idx, item in enumerate(raw_calls):
-                if not isinstance(item, dict):
-                    continue
-                fn = item.get("function")
-                if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
-                    continue
-                raw_args = fn.get("arguments")
-                if isinstance(raw_args, str):
-                    try:
-                        parsed_args = json.loads(raw_args)
-                    except json.JSONDecodeError as exc:
-                        raise VLMProviderError(
-                            f"Invalid JSON tool arguments from model: {exc}"
-                        ) from exc
-                    if not isinstance(parsed_args, dict):
-                        raise VLMProviderError(
-                            "Tool arguments JSON string must decode to an object."
-                        )
-                    args_dict = parsed_args
-                elif isinstance(raw_args, dict):
-                    args_dict = raw_args
-                else:
-                    args_dict = {}
-                parsed_calls.append(
-                    ToolCallRequest(
-                        call_id=str(item.get("id") or f"call_{idx}"),
-                        name=fn["name"],
-                        arguments=args_dict,
-                    )
-                )
+        content = "" if msg.get("content") is None else str(msg.get("content"))
+        parsed_calls = self._parse_tool_calls_list(msg.get("tool_calls"))
         return ModelToolTurn(content=content, tool_calls=parsed_calls)
 
     def _chat_with_json_tool_fallback(
         self,
         messages: Sequence[dict[str, Any]],
-        tools: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] | None,
     ) -> ModelToolTurn:
+        if not tools:
+            payload_plain: dict[str, Any] = {
+                "model": self.model,
+                "messages": self._normalize_fallback_messages(messages),
+                "stream": False,
+                "options": {"temperature": 0},
+            }
+            envelope_plain = self._post_json("/api/chat", payload_plain)
+            msg_plain = envelope_plain.get("message")
+            if not isinstance(msg_plain, dict) or not isinstance(msg_plain.get("content"), str):
+                raise VLMProviderError("Ollama fallback response missing message.content.")
+            return ModelToolTurn(content=msg_plain["content"])
+
         tool_summaries = json.dumps(list(tools), ensure_ascii=False)
-        fallback_sys = {
-            "role": "system",
-            "content": (
-                "Native tool-calling is unavailable. Reply strictly as JSON matching "
-                '{"content": string, "tool_calls": [{"name": string, "arguments": object}]}.\n'
-                f"Available tools: {tool_summaries}"
-            ),
-        }
+        extra_sys = (
+            "Native tool-calling is unavailable. Reply strictly as JSON matching "
+            '{"content": string, "tool_calls": [{"name": string, "arguments": object}]}.\n'
+            f"Available tools: {tool_summaries}"
+        )
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": [fallback_sys, *list(messages)],
+            "messages": self._normalize_fallback_messages(messages, extra_system=extra_sys),
             "stream": False,
             "think": False,
             "format": ModelToolTurn.model_json_schema(),
@@ -508,9 +572,14 @@ class OllamaModelAdapter:
         if not isinstance(msg, dict) or not isinstance(msg.get("content"), str):
             raise VLMProviderError("Ollama JSON fallback response missing message.content.")
         try:
-            return ModelToolTurn.model_validate_json(_strip_json_fences(msg["content"]))
-        except (ValidationError, ValueError, TypeError) as exc:
-            raise VLMProviderError(f"Ollama tool-fallback output invalid: {exc}") from exc
+            raw_obj = json.loads(_strip_json_fences(msg["content"]))
+        except json.JSONDecodeError as exc:
+            raise VLMProviderError(f"Ollama tool-fallback output invalid JSON: {exc}") from exc
+        if not isinstance(raw_obj, dict):
+            raise VLMProviderError("Ollama tool-fallback output must be a JSON object.")
+        content_val = "" if raw_obj.get("content") is None else str(raw_obj.get("content"))
+        parsed_calls = self._parse_tool_calls_list(raw_obj.get("tool_calls"))
+        return ModelToolTurn(content=content_val, tool_calls=parsed_calls)
 
     def unload_model(self) -> None:
         """Unload model weights immediately on Ollama (keep_alive='0', ADR-005 / TECH_SPEC)."""
