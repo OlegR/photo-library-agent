@@ -854,7 +854,6 @@ def test_backfill_phash_algo_reset_rollback_nfd_corrupt_and_reentry_preservation
     dng_corrupt_prev = write_synthetic_dng(
         cfg.archive_root / "2026/02 Лютий/2026-02-01/badprev.dng",
         preview_size=(64, 48),
-        preview_bytes=b"\xff\xd8\xff\xe0" + b"broken-prev" * 4,
     )
     nd_healthy = write_synthetic_jpeg(
         cfg.needs_date_dir / "healthy_nd.jpg", size=(64, 64), color=(90, 120, 40)
@@ -863,9 +862,18 @@ def test_backfill_phash_algo_reset_rollback_nfd_corrupt_and_reentry_preservation
     nd_corrupt.write_bytes(b"\xff\xd8\xff\xe0" + b"corrupt-nd" * 4)
 
     with PhotoLibraryCore(cfg) as core:
-        # First index without backfill succeeds cleanly even if DNG preview is corrupt.
         s0 = core.index_archive(backfill_phash=False)
-        assert s0.total_files == 2 and s0.corrupt_logged == 0
+        assert s0.total_files == 2 and s0.new_indexed == 2 and s0.corrupt_logged == 0
+
+    # Corrupt embedded JPEG scan bytes after indexing while keeping size & mtime_ns unchanged
+    # so Phase A skips unchanged files and Phase B (_backfill_missing_phashes) hits preview error.
+    dng_st = dng_corrupt_prev.lstat()
+    dng_bytes = bytearray(dng_corrupt_prev.read_bytes())
+    soi_idx = dng_bytes.index(b"\xff\xd8\xff")
+    for idx in range(soi_idx + 20, len(dng_bytes)):
+        dng_bytes[idx] = 0xAA
+    dng_corrupt_prev.write_bytes(bytes(dng_bytes))
+    os.utime(dng_corrupt_prev, ns=(dng_st.st_atime_ns, dng_st.st_mtime_ns))
 
     nd_healthy_id = _seed_needs_date_file(
         cfg,
