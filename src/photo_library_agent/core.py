@@ -188,14 +188,14 @@ class PhotoLibraryCore:
             walked = list(self.archive_fs.walk_archive())
             walked_abs_by_rel: dict[str, Path] = {}
             media_entries: list[tuple[str, Path, os.stat_result]] = []
-            xmp_rel_set: set[str] = set()
+            xmp_abs_by_rel: dict[str, Path] = {}
             for rel, abs_p, st in walked:
                 ext = Path(rel).suffix.lower()
                 if ext in ALLOWED_MEDIA_EXTS:
                     media_entries.append((rel, abs_p, st))
                     walked_abs_by_rel[rel] = abs_p
                 elif ext == ".xmp":
-                    xmp_rel_set.add(rel)
+                    xmp_abs_by_rel[rel] = abs_p
 
             total_files = len(media_entries)
             with self.db.transaction():
@@ -216,7 +216,7 @@ class PhotoLibraryCore:
                 for rel_path, abs_p, st in media_entries:
                     seen_paths.add(rel_path)
                     prev = existing.get(rel_path)
-                    has_xmp = f"{rel_path}.xmp" in xmp_rel_set
+                    has_xmp = f"{rel_path}.xmp" in xmp_abs_by_rel
                     unchanged_media = (
                         prev is not None
                         and prev.size == st.st_size
@@ -278,8 +278,9 @@ class PhotoLibraryCore:
                         media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
                         xmp_sha: str | None = None
                         if has_xmp:
+                            xmp_abs_p = xmp_abs_by_rel[f"{rel_path}.xmp"]
                             try:
-                                xmp_sha = self.archive_fs.sha256_file(f"{rel_path}.xmp")
+                                xmp_sha = self.archive_fs.sha256_path(xmp_abs_p)
                             except VolumeIOError:
                                 raise
                             except (OSError, PolicyError):
@@ -294,7 +295,7 @@ class PhotoLibraryCore:
                             continue
 
                         try:
-                            sha = self.archive_fs.sha256_file(rel_path)
+                            sha = self.archive_fs.sha256_path(abs_p)
                         except VolumeIOError:
                             raise
                         except (OSError, PolicyError) as exc:

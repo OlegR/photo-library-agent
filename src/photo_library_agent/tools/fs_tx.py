@@ -64,10 +64,16 @@ class ReadOnlyArchiveFS:
 
     def _resolve_inside(self, rel_path: str) -> Path:
         norm = normalize_nfc(rel_path)
-        candidate = (self._root / norm).resolve(strict=False)
-        if not candidate.is_relative_to(self._root):
+        for variant in dict.fromkeys((rel_path, norm, unicodedata.normalize("NFD", rel_path))):
+            candidate = (self._root / variant).resolve(strict=False)
+            if not candidate.is_relative_to(self._root):
+                raise PolicyError(f"Archive path {rel_path!r} escapes archive_root.")
+            if candidate.exists():
+                return candidate
+        fallback = (self._root / norm).resolve(strict=False)
+        if not fallback.is_relative_to(self._root):
             raise PolicyError(f"Archive path {rel_path!r} escapes archive_root.")
-        return candidate
+        return fallback
 
     def resolve_readonly_path(self, rel_path: str) -> Path:
         """Resolve an archive relative POSIX path strictly inside archive_root."""
@@ -109,6 +115,13 @@ class ReadOnlyArchiveFS:
     def sha256_file(self, rel_path: str) -> str:
         target = self._resolve_inside(rel_path)
         return AtomicFS.sha256_file(target)
+
+    def sha256_path(self, abs_path: Path) -> str:
+        """Hash a walked archive path after verifying containment strictly inside archive_root."""
+        resolved = abs_path.resolve(strict=False)
+        if not resolved.is_relative_to(self._root):
+            raise PolicyError(f"Archive path {abs_path} escapes archive_root.")
+        return AtomicFS.sha256_file(abs_path)
 
 
 class AtomicFS:
