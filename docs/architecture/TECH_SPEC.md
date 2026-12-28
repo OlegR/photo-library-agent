@@ -1,8 +1,8 @@
 # Technical Specification (`TECH_SPEC.md`): Photo Library Organizer Agent
 
-**Status:** `v1.0 Baselined (Phase 2 Architecture — Ready for Milestone 1.1)`  
+**Status:** `v1.1 (Phase 2 Architecture + M1.2 CR-001/CR-002 Sync)`  
 **Target Platform:** macOS Apple Silicon (`arm64`, 8 GB Unified Memory baseline), Python `>= 3.12` (`uv`), `ExifTool` (`>= 13.59`), `FFmpeg`/`FFprobe` (M1.2), Local `Ollama` (M1.2)  
-**Authoritative Upstream Specs:** [intent_baseline.md](../requirements/intent_baseline.md) (`v1.10`), [domain_rules.md](../requirements/domain_rules.md), [prd.md](../requirements/prd.md) (`v1.0`), [use_cases.md](../requirements/use_cases.md), [decision_log.md](../requirements/decision_log.md) (`DEC-001`..`DEC-053`)  
+**Authoritative Upstream Specs:** [intent_baseline.md](../requirements/intent_baseline.md) (`v1.12`), [domain_rules.md](../requirements/domain_rules.md), [prd.md](../requirements/prd.md) (`v1.0`), [use_cases.md](../requirements/use_cases.md), [decision_log.md](../requirements/decision_log.md) (`DEC-001`..`DEC-055`), [CR-001](../changes/CR-001-needs-date-use-mtime.md), [CR-002](../changes/CR-002-ux-cli-flags-profile-and-datadir.md)  
 **Architecture Decisions:** [ADR-001](adr/ADR-001-sqlite-library-index-and-journal.md) .. [ADR-005](adr/ADR-005-local-vlm-provider-8gb-apple-silicon.md)
 
 ---
@@ -20,13 +20,13 @@
 
 | Component / Pipeline Stage | Milestone 1.1 (Deterministic Production XnView Replacement) | Milestone 1.2 (Local AI Curation, Agent & Memory) |
 | :--- | :--- | :--- |
-| **Core API & CLI** | M1.1 `PhotoLibraryCore` + `typer` CLI (`index`, `ingest`, `apply`, `needs-date`, `reconcile`) | Adds `get/propose/commit_preference_change`, `prefs show/set/reset`, `chat` Agent loop |
-| **SQLite Schema** | `schema_version = 1`: 5 M1.1 tables (`perceptual_hash` columns kept `NULL` for zero-rewrite backfill) | Forward migration `schema_version = 2` adds `preference_memory` + populates `perceptual_hash` |
+| **Core API & CLI** | M1.1 `PhotoLibraryCore` + `typer` CLI (`index`, `ingest`, `apply`, `needs-date`, `reconcile`) | Adds `setup`/`config show`, `--library`/`--incoming` + aliases, auto `data_dir`, `--use-mtime`, `get/propose/commit_preference_change`, `prefs show/set/reset`, `chat` Agent loop |
+| **SQLite Schema** | `schema_version = 1`: 5 M1.1 tables (`perceptual_hash` columns kept `NULL` for zero-rewrite backfill) | Forward migration `schema_version = 2` adds `preference_memory`, extends `date_source` CHECK with `'manual_mtime'`, + populates `perceptual_hash` |
 | **Stage 1: Hygiene & `.xmp`** | Full magic-bytes check (`DEC-046`), `.xmp` binding (`DEC-029`), OS junk queue (`DEC-044`) | Unchanged |
 | **Stage 2 / 5a: Dedup** | `byte_exact` (SHA-256) & `pixel_hash_v1` across `<ARCHIVE_ROOT>`, `_inbox/`, `_needs_date/` | Adds incremental `phash_dct64_v1` backfill on `archive_items` & M1.1 `NEEDS_DATE` rows (`UC-10`) |
-| **Stage 3: Clutter** | Deterministic OS tags/prefixes & mobile+desktop `.png` screen dimensions + companion cascade | Adds VLM clutter classification (screenshots, receipts, docs, memes) |
+| **Stage 3: Clutter** | Deterministic OS tags/prefixes & mobile+desktop `.png` screen dimensions + companion cascade | Adds VLM clutter classification (screenshots, `photo_of_screen` `#9`, receipts, docs, memes) |
 | **Stage 4: Companions** | Live `.mov` (`ContentIdentifier`) + same-folder/same-stem `RAW+JPEG/HEIC` + `DEC-045` date inheritance | Adds cross-folder & `<ARCHIVE_ROOT>` `RAW+JPEG` matching via `phash_dct64_v1`; preserves `DEC-051` exemption |
-| **Stage 5 / `_needs_date/`** | Full timestamp resolution, Tier 1 & Tier 2 checks, `assign_date`/`approx`/`clock_shift`/`tz_retag`/`confirm_existing` | Same + `VLM` visual hints surfaced in `NeedsDateBatch` |
+| **Stage 5 / `_needs_date/`** | Full timestamp resolution, Tier 1 & Tier 2 checks, `assign_date`/`approx`/`clock_shift`/`tz_retag`/`confirm_existing` | Adds `--use-mtime` (`use_mtime`, `CR-001`) + `VLM` visual hints surfaced in `NeedsDateBatch` |
 | **Stage 5b / 6: Variants & Bursts** | Inactive (`DEC-017` `ACCEPTED_RISK`) | Active: `Step 6a` bursts → `Step 6b` global variants → `Step 6c` VLM + fallback keeper |
 | **Stage 7: Quality** | Inactive | Active: `blur`, `exposure`, VLM `bad_framing` (`>= 1024px` guard on standalone `RAW` per `DEC-049`) |
 | **Stage 7b: `approx` Ordering** | Deterministic M1.1 sort chain (`m1_default` bucket `[13:00:00..23:59:59]`) + `folder_cursors` | Adds VLM `DEC-022` time-of-day buckets + `ffmpeg` video keyframes (`midday` fallback) |
@@ -78,7 +78,7 @@ photo-library-agent/
 ├── uv.lock
 ├── .github/workflows/
 │   ├── privacy-guard.yml              # Active CI: gitleaks full-history + scripts/privacy_check.py
-│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-latest (ffmpeg added in M1.2)
+│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-15 (ffmpeg added in M1.2)
 ├── .githooks/
 │   ├── pre-commit                     # Local hook: scripts/privacy_check.py --staged
 │   └── pre-push                       # Local hook: full scripts/privacy_check.py (+ local gitleaks if installed)
@@ -87,7 +87,7 @@ photo-library-agent/
 │   └── architecture/                  # TECH_SPEC.md, DIAGRAMS.md, adr/ADR-001..005.md, EVALS.md, audit_report.md
 ├── src/photo_library_agent/
 │   ├── __init__.py
-│   ├── config.py                      # RuntimeConfig (archive_root, staging_root, data_dir, batch_tz; [M1.2: model])
+│   ├── config.py                      # RuntimeConfig + CR-002 workspace profile/auto data_dir resolution (no sandbox/* default)
 │   ├── contracts.py                   # Pydantic v2 DTOs (IndexStats, DryRunPlan, NeedsDateBatch, ExecutionResult...)
 │   ├── core.py                        # PhotoLibraryCore facade + ProgressEvent emitter (calls planner directly)
 │   ├── errors.py                      # Shared exception hierarchy (PolicyError, LockBusyError, PlanStaleError, ConflictAbortError, ExternalToolError, VolumeIOError)
@@ -117,7 +117,7 @@ photo-library-agent/
 │   │   └── vlm_provider.py            # [M1.2 only] LocalModelProvider protocol + loopback Ollama adapter
 │   ├── agent/                         # [M1.2 only] ReAct AgentExecutor + confirmation-gated preference tools
 │   └── cli/
-│       └── app.py                     # Typer CLI commands & Rich formatters (imports core/contracts/config/errors only)
+│       └── app.py                     # Typer CLI commands (--library/--incoming + aliases, setup, config show, M1.2 prefs/chat) & Rich formatters (imports core/contracts/config/errors only)
 ├── scripts/
 │   ├── privacy_check.py               # Public-repo guard (media/DB/env/.DS_Store/secrets/PII check)
 │   ├── gen_synthetic_archive.py       # NFR-1 synthetic 100k tree generator (for EVALS.md benchmark)
@@ -160,15 +160,32 @@ All methods accept an optional `on_progress: Callable[[ProgressEvent], None] | N
 ### 3.3 CLI Command Surface (`photo-agent`)
 
 ```text
-photo-agent [--archive-root PATH] [--staging-root PATH] [--data-dir PATH] COMMAND ...
-  # Root options also read PLA_ARCHIVE_ROOT / PLA_STAGING_ROOT / PLA_DATA_DIR
+photo-agent [--library PATH | --archive-root PATH] [--incoming PATH | --staging-root PATH] \
+            [--data-dir PATH] [--profile PATH] COMMAND ...
+  # Workspace-scoped precedence (CR-002 / DEC-055): CLI flags > Envvars > Saved profile
+  # (~/.config/photo-library-agent/profile.json, or ${XDG_CONFIG_HOME}/photo-library-agent/profile.json,
+  # or --profile / PLA_PROFILE override; 0o600 in 0o700 dir, O_NOFOLLOW) > fail-fast PolicyError (exit 2).
+  # main_callback keeps root resolution lazy so --help, setup, and config show work when unconfigured,
+  # and profile I/O resides in config.py (cli/app.py keeps zero direct os/pathlib writes).
+  # Conflicting same-tier dual-alias flags/envvars (--library vs --archive-root on CLI,
+  # PLA_LIBRARY vs PLA_ARCHIVE_ROOT in env when no CLI flag in that pair is passed) fail fast with PolicyError.
+  # Overriding --library vs saved profile NEVER reuses profile.data_dir or profile.batch_tz and requires --incoming.
+  # Omitting --data-dir auto-derives OS app-data dir:
+  #   ${XDG_DATA_HOME}/photo-library-agent/libraries/<slug>-<sha256_12>/ (when XDG_DATA_HOME set)
+  #   else macOS ~/Library/Application Support/photo-library-agent/libraries/<slug>-<sha256_12>/
+  #   else Linux ~/.local/share/photo-library-agent/libraries/<slug>-<sha256_12>/
+  # If an auto-derived data_dir has no library.db yet while ./sandbox/data/library.db exists in CWD,
+  # emit a non-mutating stderr warning pointing to --data-dir ./sandbox/data (safe for --json stdout).
+photo-agent setup [--library PATH] [--incoming PATH] [--data-dir PATH] [--tz TZ] [--clear-tz] [--yes] [--json]  # [M1.2 CR-002: warns+confirms/--yes on missing --library dir or existing profile overwrite]
+photo-agent config show [--json]                                                                   # [M1.2 CR-002: read-only diagnostic; returns exit 0 with configured=false when unconfigured]
 photo-agent index [--json]                                  # [M1.2 adds: --backfill-phash]
 photo-agent ingest [--tz +02:00|Europe/Kyiv] [--yes] [--json]
 photo-agent apply <plan_token> [--json]             # Explicit two-step execution of a previously previewed DryRunPlan
 photo-agent needs-date list [--batch-id ID] [--folder NAME] [--camera STR] [--reason CODE] [--ids ID1,ID2] [--json]
 photo-agent needs-date resolve [--batch-id ID | --ids ID1,ID2 | --folder NAME | ...] \
-    (--assign-date ISO | --assign-approx YYYY[-MM[-DD]] | --clock-shift +02:00:00 | --tz-retag +02:00 | --confirm-existing) \
+    (--assign-date ISO | --assign-approx YYYY[-MM[-DD]] | --use-mtime | --clock-shift +02:00:00 | --tz-retag +02:00 | --confirm-existing) \
     [--confirm-pre-1995] [--tz +02:00] [--yes] [--json]
+    # Note: --use-mtime added in M1.2 (CR-001 / DEC-054)
 photo-agent reconcile [--json]
 photo-agent prefs show [--json]                    # [M1.2 only]
 photo-agent prefs set <key> <value> [--json]       # [M1.2 only] (fail-fast PolicyError if out of bounds)
@@ -184,7 +201,7 @@ photo-agent chat                                   # [M1.2 only] interactive Age
 
 ## 4. Data Architecture & SQLite DDL (`ADR-001`)
 
-Database location: `<DATA_ROOT>/library.db` (strictly outside `<ARCHIVE_ROOT>`, e.g. `sandbox/data/library.db` or `~/Library/Application Support/photo-library-agent/library.db`).
+Database location: `<DATA_ROOT>/library.db` (strictly outside `<ARCHIVE_ROOT>`, e.g. auto-derived per-library OS app-data `~/Library/Application Support/photo-library-agent/libraries/<slug>-<sha256_12>/library.db`, `${XDG_DATA_HOME:-~/.local/share}/photo-library-agent/libraries/<slug>-<sha256_12>/library.db`, or explicit `--data-dir` / `sandbox/data/library.db`).
 
 ### 4.1 Connection Pragmas
 Applied on every connection open:
@@ -331,6 +348,15 @@ CREATE INDEX IF NOT EXISTS idx_journal_orig_sha ON staging_journal(original_sha2
 CREATE INDEX IF NOT EXISTS idx_journal_pixel ON staging_journal(pixel_hash) WHERE pixel_hash IS NOT NULL;
 
 -- Forward-only migration schema_version = 2 (added strictly in Milestone 1.2):
+-- Executed atomically inside an explicit BEGIN IMMEDIATE transaction (re-checking schema_version == 1
+-- under transaction lock without sqlite3 executescript(), preventing concurrent connect() TOCTOU):
+--   1. Create preference_memory table below.
+--   2. Rebuild archive_items & staging_journal tables preserving all rows, archive_items.id values,
+--      and all 10 indexes to extend CHECK (date_source IN (...)) with 'manual_mtime' (CR-001 / DEC-054):
+--      ('internal_exif', 'container_tag', 'internal_xmp', 'sidecar_xmp', 'filename_parsed',
+--       'inherited_raw', 'manual_exact', 'manual_mtime', 'manual_shift', 'manual_tz',
+--       'manual_approx', 'archive_path').
+--   3. Update index_metadata SET schema_version = 2 WHERE id = 1.
 CREATE TABLE IF NOT EXISTS preference_memory (
     key TEXT PRIMARY KEY,
     value REAL NOT NULL,
@@ -446,14 +472,14 @@ Every file in `_inbox/` passes through a lightweight (~60-line) 4 KB header pref
 ### 6.4 Stage 3 & Stage 4 — Clutter, Companion Cascade & `RAW+JPEG`
 - **Stage 3 (`screenshots > variants`):**
   - *M1.1:* Match case-insensitive `EXIF:UserComment == "Screenshot"`, `"Screenshot"`/`"screencapture"` in `PNG:Software` / `IFD0:Software` / `EXIF:Software` / `XMP:CreatorTool`, filename prefix `Screenshot_`, `Screenshot `, `Screen Shot `, `Знімок екрана`, `Скріншот`, OR non-camera `.png` (`Make` & `Model` both absent) matching either `(W, H)` or `(H, W)` in `domain_rules.md §6.3` mobile/desktop sets (`DEC-024`, `DEC-033`). Never match `Apple:ImageCaptureType == 1` (`ProRAW`) or untagged `.jpg` by dimensions in M1.1.
-  - *M1.2:* Add VLM clutter classifier (`receipt`, `document`, `meme`, `screenshot`) on remaining photos (`ADR-005`).
+  - *M1.2:* Add VLM clutter classifier (`screenshot`, `photo_of_screen` `#9` — conservatively distinguishing full-frame device/monitor photos from ordinary indoor photos with a TV/laptop in the background — `receipt`, `document`, `meme`) on remaining photos (`ADR-005`).
   - *Cascade:* Any companion (`ContentIdentifier` Live `.mov <= 5s`, or `RAW` matching `§5.1`) routes directly to `_review/screenshots/` (scoped strictly within selected `NeedsDateBatch` during `NeedsDateBatch` re-entry per `DEC-053`).
 - **Stage 4 (Companions → `_review/variants/`):**
   - Exclude Stage 1–3 quarantined anchors.
   - *Live Photo `.mov`:* `duration <= 5.0s` AND `QuickTime:ContentIdentifier == Apple:ContentIdentifier` of still `.jpg/.jpeg/.heic/.heif` (in `_inbox/`, `_needs_date/`, or `archive_items` for `INBOX` mode; strictly selected `NeedsDateBatch` + `archive_items` for `NEEDS_DATE_REENTRY` per `DEC-053`).
   - *`RAW + JPEG/HEIC/HEIF` (incl. ProRAW `.dng+.heic`):*
     - M1.1: In `INBOX` mode, match within `(dirname, NFC(base_stem).casefold())` inside `_inbox/` OR between `_inbox/` and `_needs_date/` sharing `(original_inbox_folder, NFC(base_stem).casefold())` (`domain_rules.md §5.1`, quarantining the paired `RAW` to `_review/variants/` under `source_scope`); in `NeedsDateBatch` re-entry, match strictly within selected `(needs_date_batch_id, original_inbox_folder, NFC(base_stem).casefold())` per `DEC-053`. Guard against conflicting `Make`/`Model` (when both non-empty), conflicting `DateTimeOriginal > 1s` (UTC if both carry offsets, else wall-clock), or differing orientation-invariant aspect ratio `|r1 - r2| / max(r1, r2) > 0.01` where `r = max(W,H)/min(W,H)`.
-    - **Date Inheritance (`DEC-045`):** If paired still photo (within active `_inbox/` or active `NeedsDateBatch`—or incoming `_inbox/` still matching `_needs_date/` `RAW`) has `missing_date` / `zero_date` AND paired `RAW` has a valid non-Tier-1 capture date (`!missing && !zero && !epoch_reset && !future && !pre_1995`), copy date to still photo (`date_source = 'inherited_raw'`, forcing Stage 8 Step 3 Staged Write) while routing the paired `RAW` (+ bound `.xmp`) to `_review/variants/`.
+    - **Date Inheritance (`DEC-045`):** If paired still photo (within active `_inbox/` or active `NeedsDateBatch`—or incoming `_inbox/` still matching `_needs_date/` `RAW`) has `missing_date` / `zero_date` (and has NOT already been assigned a `manual_*` resolution such as `manual_mtime`) AND paired `RAW` has a valid non-Tier-1 capture date (`!missing && !zero && !epoch_reset && !future && !pre_1995`), copy date to still photo (`date_source = 'inherited_raw'`, forcing Stage 8 Step 3 Staged Write) while routing the paired `RAW` (+ bound `.xmp`) to `_review/variants/`.
     - M1.2: Extend `RAW+JPEG` matching across folders & `<ARCHIVE_ROOT>` requiring identical `Make + Model` + `DTO <= 1s` + `<= 1%` aspect ratio + `phash_dct64_v1 >= variant_similarity_threshold`. Preserve `DEC-035` / `DEC-051` exemption when incoming still photo matches an existing `<ARCHIVE_ROOT>` `RAW`.
 
 ### 6.5 Stage 5 — Timestamp Extraction, Tier 1/2 Anomalies & `_needs_date/` Rules
@@ -470,15 +496,16 @@ Every file in `_inbox/` passes through a lightweight (~60-line) 4 KB header pref
   - Evaluated per `dirname(source_path)` strictly on surviving non-Tier-1 dated items (`Stages 1–4` & `Tier 1` excluded from numerator & denominator):
     - `batch_outlier`: If `N >= 5`, find maximum 14-day sliding window (`end - start <= 14 days`, tie-break count by newest window median). If window count `>= 0.80 * N`, compute `cluster_median`. Flag device groups `(Make, Model, BodySerialNumber|InternalSerialNumber)` (or `(Make, Model)`) whose group median differs from `cluster_median` by `> 30 days`, and flag `"unknown_camera"` items individually if `|ts - cluster_median| > 30 days`.
     - `tz_drift`: Partition surviving items into contiguous `<= 48h` sub-windows. Within each sub-window, cluster valid non-`(0,0)` GPS items by single-linkage Haversine distance `<= 500.0 m` (`AND`-filter); items lacking GPS join only if `<= 1` GPS spatial cluster exists in that sub-window. Compute item offsets (`EXIF:OffsetTimeOriginal` on photos; explicit offset in `Keys:CreationDate`/`QuickTime:CreationDate`/`XMP:DateCreated` or `DEC-021` video GPS offset—NEVER raw QuickTime UTC `MediaCreateDate`/`TrackCreateDate`; else `GPSTimeStamp + GPSDateStamp`). Named devices each cast `1` vote equal to their strict-majority (`> 50%`) mode offset (`"unknown_camera"` votes `0`). If a strict majority of offset-bearing named devices agree on `majority_offset`, flag any named device or `"unknown_camera"` item whose offset differs by `ΔH ∈ {±1..±26h}` (`±5 min` tolerance).
-- **`_needs_date/` Action Validation Matrix (`DEC-039`, `DEC-052`):**
+- **`_needs_date/` Action Validation Matrix (`DEC-039`, `DEC-052`, `DEC-054`):**
   - `assign_date` / `assign_approx`: Permitted on any `_needs_date/` item; validates output against `1970`, `1904`, `0000`, `> now+24h`, and `< 1995` (unless `--confirm-pre-1995`), exempting `1980-01-01`/`2000-01-01`.
+  - `use_mtime` (`--use-mtime`, `CR-001`): Permitted on any selected `_needs_date/` item (reject non-empty `value` with `PolicyError` across `use_mtime` and `confirm_existing`; `filter_needs_date_items` guards out-of-range OS `st_mtime` with `file_mtime = "out_of_range"` instead of crashing); reads `current_path.lstat().st_mtime` (preserved across `EXDEV` copies too), validates **both** raw UTC `datetime.fromtimestamp(st_mtime, tz=UTC)` (`st_mtime == 0`, `1970-01-01`, `1904-01-01`, wrapping invalid OS `mtime` range errors in `PolicyError`) **and** localized timestamp (`DEC-021`: `batch_tz → GPS → host`) against `1970`, `1904`, `> now+24h`, and `< 1995` (unless `--confirm-pre-1995`; exempting `1980`/`2000`), sets `date_precision = 'exact'`, `date_source = 'manual_mtime'`, `requires_staged_write = True`, and skips `Step 6a` bursts on re-entry.
   - `clock_shift (Δt)` & `tz_retag (target_tz)`: Strictly rejected (`PolicyError`) if `missing_date` or `zero_date` in `anomaly_reasons[]`. `tz_retag` preserves local wall-clock time & target filename, sets offset tags to `target_tz`, and recomputes UTC `MediaCreateDate`/`TrackCreateDate = wall_clock - target_tz` (`DEC-052`).
   - `confirm_existing`: Strictly rejected if `missing_date`, `zero_date`, `future_date`, or `1970`/`1904` `epoch_reset` in `anomaly_reasons[]`, OR `pre_1995` without `--confirm-pre-1995`, OR `web_export_chaos` lacking valid `EXIF:DateTimeOriginal` (photo) / container tag (video). Triggers **Staged Write** whenever (a) any active anomaly requires tag alignment (`photo |DTO - CreateDate| > 24h` `tag_discrepancy`, video `tag_discrepancy`, or `web_export_chaos` with valid `DTO`/container tag on non-`RAW`; or `RAW` `tag_discrepancy` / `web_export_chaos` when `xmp_source_path IS NOT NULL` per `domain_rules.md §4.3`) OR (b) `date_source` requires deferred write (`filename_parsed`, `inherited_raw`, `internal_xmp`, `sidecar_xmp`, UTC/naive video, or `.avi`/`.mpg`/`.mpeg` lacking matching explicit-offset `.xmp`); otherwise **Direct Move** (including non-`RAW` `|EXIF - filename| > 24h` without internal tag conflict or deferred write, `batch_outlier`, `tz_drift`, confirmed `pre_1995`, `1980`/`2000`, and `RAW` `tag_discrepancy`/`web_export_chaos` without `xmp_source_path`).
 
 ### 6.6 Stage 5b, Stage 6 (`6a → 6b → 6c`) & Stage 7 (M1.2)
 - **M1.2 Lazy Backfill for `NEEDS_DATE` Rows:** Before running `Stage 5b` or `Step 6b`, lazily compute and persist `phash_dct64_v1` (`staging_journal.perceptual_hash`) for any existing `NEEDS_DATE` row created under M1.1 where `perceptual_hash IS NULL` (skipping valid `RAW` without embedded preview per `DEC-049`; isolating corrupt previews to `_review/corrupted/`).
 - **Stage 5b:** Runs ONLY on `INBOX` runs for Tier 1/2 items slated for `_needs_date/` against `<ARCHIVE_ROOT>`, existing `_needs_date/`, and other Tier 1/2 `_inbox/` items (`Step 6b` handles Tier 1/2 ↔ dated `_inbox/` after `Step 6a`).
-- **Stage 6a (Intra-Batch Bursts):** Active-batch clean non-approx photos (`exact`, `filename_parsed`, `shifted_clock` only; standalone `RAW` via embedded preview; skip `RAW` with absent preview). Sort by `(utc_or_local_ts, int_subsec_or_0, natural_filename)`. Chain consecutive items `(i, i+1)` sharing `(Make, Model)` (or `"unknown_device"` + normalized `long x short`) with `Δt <= 5.0s` AND `phash_similarity(i, i+1) >= burst_similarity_threshold`. Emit clusters with `len >= 2`.
+- **Stage 6a (Intra-Batch Bursts):** Active-batch clean non-approx photos (`exact`, `filename_parsed`, `shifted_clock` only — excluding `manual_mtime` save-time resolutions per `DEC-054`; standalone `RAW` via embedded preview; skip `RAW` with absent preview). Sort by `(utc_or_local_ts, int_subsec_or_0, natural_filename)`. Chain consecutive items `(i, i+1)` sharing `(Make, Model)` (or `"unknown_device"` + normalized `long x short`) with `Δt <= 5.0s` AND `phash_similarity(i, i+1) >= burst_similarity_threshold`. Emit clusters with `len >= 2`.
 - **Stage 6b (Symmetric Global Variants):** Evaluate ALL active items (outside-burst dated, individual burst frames, surviving Tier 1/2) symmetrically against `<ARCHIVE_ROOT>`, `remaining _needs_date/`, and other active items (explicitly skipping pairs inside the **same** `Step 6a` burst cluster and exempting incoming `.jpg`/`.jpeg`/`.heic`/`.heif` matching archived `RAW` per `DEC-051`) at `phash_similarity >= variant_similarity_threshold`. Winner priority within staging: `(width * height) → (HEIC == PNG == TIFF > JPEG > RAW) → EXIF score → byte_size → -filename`.
 - **Stage 6c (Burst Keeper):** For each burst cluster with `>= 2` surviving frames after `Step 6b`, pick 1 `recommended_keeper` (VLM evaluation + fallback `blur_laplacian_score → min(exposure_clip_ratio) → EXIF score → byte_size → -filename`), others → `_review/bursts/`. Clusters reduced to `1` survivor dissolve cleanly to Stage 7.
 - **Stage 7 (`low_quality`):** Check `blur` & `exposure` (`ADR-004`, skipping `RAW` preview `< 1024px`) and VLM `bad_framing` (skipping valid `RAW` if embedded preview is absent per `AUD-009`, isolating corrupt previews to `_review/corrupted/`).
@@ -498,7 +525,7 @@ Executed strictly **after** Stage 7 filtering so quarantined items never create 
 ### 7.1 Single-Writer Lock & Non-Overwriting Move Primitive
 - **Lock:** `<STAGING_ROOT>/.agent.lock` (`fcntl.flock(LOCK_EX | LOCK_NB)`), held during planning (`Stages 1–7b`), `index_archive`, `reconcile`, and `Stage 8`—explicitly released between `DryRunPlan` generation and human approval.
 - **Same-Volume Atomic Move:** `os.link(src, dst)` → verify destination exists & matches expected SHA-256 (if staged/copied) → `os.unlink(src)` strictly after media + optional `.xmp` moves complete. If `os.link` raises `FileExistsError` → **immediate `DEC-037` abort** (never overwrite!).
-- **Cross-Volume Move (`errno.EXDEV`):** Create `.__agent_<uuid>.partial` in `dst.parent` using `os.open(..., os.O_WRONLY | os.O_CREAT | os.O_EXCL)`, stream copy + `fsync`, verify `sha256`, `os.link(partial, dst)` (aborting on `FileExistsError` per `DEC-037`), `os.unlink(partial)`, and `os.unlink(src)` after media + `.xmp` both succeed.
+- **Cross-Volume Move (`errno.EXDEV`):** Create `.__agent_<uuid>.partial` in `dst.parent` using `os.open(..., os.O_WRONLY | os.O_CREAT | os.O_EXCL)`, stream copy + `fsync`, preserve `(st_atime_ns, st_mtime_ns)` from source via `os.utime` (`CR-001` `mtime` fidelity), verify `sha256`, `os.link(partial, dst)` (aborting on `FileExistsError` per `DEC-037`), `os.unlink(partial)`, and `os.unlink(src)` after media + `.xmp` both succeed.
 
 ### 7.2 `DryRunPlan` Staleness Guard (`domain_rules.md §7`)
 Before Stage 8 begins (`Crash-Reconcile First` already ran under `.agent.lock`):
@@ -572,4 +599,4 @@ Because `photo-library-agent` is a **Public** GitHub repository:
 2. **Code DoD per PR:** `ruff format --check` + `ruff check` + `mypy --strict` + `pytest` + security/hygiene scan (verify no tracked media/db/secret tokens).
 3. **GitHub Actions CI (`.github/workflows/ci.yml`):**
    - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
-   - **Job 2 (`macos-ci` on `macos-latest`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).
+   - **Job 2 (`macos-ci` on `macos-15`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline; adding `ffmpeg` in M1.2); logs `exiftool -ver`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool` integration).

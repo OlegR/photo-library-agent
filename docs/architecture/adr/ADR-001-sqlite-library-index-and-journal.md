@@ -27,7 +27,7 @@ Use **Python stdlib `sqlite3`** backed by a single local SQLite database file (`
 - `PRAGMA temp_store = MEMORY;` and bounded `PRAGMA cache_size = -32768;` (~32 MB page cache cap to protect 8 GB RAM budget)
 - Hand-written, forward-only SQL schema migrations tracked via `index_metadata.schema_version` (no heavy ORM like SQLAlchemy or Alembic).
 
-*(Note: M1.2 `Preference Memory` keys live in table `preference_memory` added via forward-only migration `schema_version = 2` in M1.2—leaving `schema_version = 1` strictly focused on the 5 M1.1 tables while keeping nullable `perceptual_hash` columns ready in `v1` for zero-rewrite backfill.)*
+*(Note: M1.2 `Preference Memory` keys live in table `preference_memory` added via forward-only migration `schema_version = 2` in M1.2, which also atomically rebuilds `archive_items` and `staging_journal` inside `BEGIN IMMEDIATE` to add `'manual_mtime'` [`CR-001` / `DEC-054`] to `CHECK (date_source IN ...)` while keeping `schema_version = 1` strictly focused on the 5 M1.1 tables and nullable `perceptual_hash` columns ready for zero-rewrite backfill.)*
 
 ---
 

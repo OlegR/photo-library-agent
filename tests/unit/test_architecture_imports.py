@@ -186,7 +186,7 @@ def test_no_m12_stubs_in_m11() -> None:
     assert "preference_memory" not in schema_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "ffmpeg" not in ci_text.lower()
+    assert "ffmpeg" in ci_text.lower()
 
     cmd_names = {
         cmd.name or (cmd.callback.__name__ if cmd.callback else "")
