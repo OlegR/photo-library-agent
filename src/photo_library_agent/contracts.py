@@ -1,4 +1,4 @@
-"""Typed Pydantic v2 DTO contracts and domain constants for M1.1."""
+"""Typed Pydantic v2 DTO contracts and domain constants."""
 
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ DateSource = Literal[
     "filename_parsed",
     "inherited_raw",
     "manual_exact",
+    "manual_mtime",
     "manual_shift",
     "manual_tz",
     "manual_approx",
@@ -86,10 +87,18 @@ ExecutionStatus = Literal[
 NeedsDateActionType = Literal[
     "assign_date",
     "assign_approx",
+    "use_mtime",
     "clock_shift",
     "tz_retag",
     "confirm_existing",
 ]
+PreferenceKey = Literal[
+    "blur_laplacian_threshold",
+    "exposure_clip_ratio",
+    "variant_similarity_threshold",
+    "burst_similarity_threshold",
+]
+PreferenceUpdatedBy = Literal["default", "cli", "agent_confirmed"]
 
 
 class IndexStats(BaseModel):
@@ -141,6 +150,7 @@ class PlannedAction(BaseModel):
     original_xmp_sha256: str | None = None
     file_size: int = 0
     pixel_hash: str | None = None
+    perceptual_hash: int | None = None
     width: int | None = None
     height: int | None = None
     exif_make: str | None = None
@@ -434,3 +444,40 @@ class StagingJournalRecord(BaseModel):
     plan_token: str | None = None
     created_at: str
     updated_at: str
+
+
+class PreferenceRecord(BaseModel):
+    """Persisted preference_memory row."""
+
+    model_config = ConfigDict(frozen=True)
+
+    key: PreferenceKey
+    value: float
+    updated_at: str | None = None
+    updated_by: PreferenceUpdatedBy = "default"
+
+
+class PreferenceSnapshot(BaseModel):
+    """Resolved M1.2 preference thresholds clamped inside safe Guardrails bounds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    blur_laplacian_threshold: float
+    exposure_clip_ratio: float
+    variant_similarity_threshold: float
+    burst_similarity_threshold: float
+    records: list[PreferenceRecord] = Field(default_factory=list)
+
+
+class PendingPreferenceChange(BaseModel):
+    """Confirmation-gated preference mutation proposal (DEC-050)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    proposal_token: str
+    key: PreferenceKey
+    previous_value: float
+    proposed_value: float
+    reset: bool = False
+    created_at: datetime
+    expires_at: datetime

@@ -558,6 +558,7 @@ def assign_archive_destinations_stage7b(
                 original_xmp_sha256=cand.xmp_sha256,
                 file_size=cand.file_size,
                 pixel_hash=cand.pixel_hash,
+                perceptual_hash=cand.perceptual_hash,
                 width=cand.width,
                 height=cand.height,
                 exif_make=cand.exif_make,

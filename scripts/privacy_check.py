@@ -92,6 +92,7 @@ BLOCKED_PATH_PARTS: frozenset[str] = frozenset(
         "id_ed25519",
         ".netrc",
         "credentials.json",
+        "profile.json",
     }
 )
 
@@ -125,7 +126,7 @@ CONTENT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "local_user_path",
         re.compile(
-            r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|(?i:C:[\\/]+Users[\\/][A-Za-z0-9._-]+))"
+            r"(?:/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|(?i:C:[\\/]+Users[\\/]+[A-Za-z0-9._-]+))"
         ),
     ),
     (

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import stat
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -1052,6 +1053,16 @@ def _validate_resolved_datetime(
         )
 
 
+def validate_needs_date_resolution_args(resolution: NeedsDateResolution) -> None:
+    """Fail fast on invalid NeedsDateResolution action/value combinations."""
+    action = resolution.action
+    value = (resolution.value or "").strip()
+    if action in {"assign_date", "assign_approx", "clock_shift", "tz_retag"} and not value:
+        raise PolicyError(f"Action {action} requires a non-empty value.")
+    if action in {"use_mtime", "confirm_existing"} and value:
+        raise PolicyError(f"Action {action} does not accept a value argument.")
+
+
 def resolve_needs_date_candidates(
     candidates: list[PipelineCandidate],
     extractions: Mapping[str, InitialDateExtraction],
@@ -1065,8 +1076,51 @@ def resolve_needs_date_candidates(
     action = resolution.action
     value = (resolution.value or "").strip()
 
-    if action in {"assign_date", "assign_approx", "clock_shift", "tz_retag"} and not value:
-        raise PolicyError(f"Action {action} requires a non-empty value.")
+    validate_needs_date_resolution_args(resolution)
+
+    if action == "use_mtime":
+        for cand in candidates:
+            try:
+                st = cand.current_path.lstat()
+            except OSError as exc:
+                raise PolicyError(
+                    f"use_mtime: failed to inspect mtime for {cand.current_path.name}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise PolicyError(
+                    f"use_mtime: refused symlink or non-regular file {cand.current_path.name}."
+                )
+            if st.st_mtime == 0:
+                raise PolicyError(
+                    f"use_mtime: rejected forbidden 0/1970 epoch mtime on {cand.current_path.name}."
+                )
+            try:
+                raw_utc_dt = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise PolicyError(
+                    f"use_mtime: out-of-range mtime on {cand.current_path.name}: {exc}"
+                ) from exc
+            if _is_epoch_1970_or_1904(raw_utc_dt):
+                raise PolicyError(
+                    f"use_mtime: rejected forbidden 1970/1904 epoch mtime ({raw_utc_dt.date()})."
+                )
+            tz_info, tz_label = resolve_target_tz(batch_tz, cand.gps_coords)
+            localized = raw_utc_dt.replace(microsecond=0).astimezone(tz_info)
+            _validate_resolved_datetime(
+                localized,
+                confirm_pre_1995=resolution.confirm_pre_1995,
+                ref_now=ref_now,
+                action_label="use_mtime",
+            )
+            cand.resolved_timestamp = localized.isoformat()
+            cand.target_tz = tz_label
+            cand.date_precision = "exact"
+            cand.date_source = "manual_mtime"
+            cand.approx_bucket = None
+            cand.pre_1995_confirmed = resolution.confirm_pre_1995
+            cand.anomaly_reasons = []
+            cand.requires_staged_write = True
+        return
 
     if action == "assign_date":
         parsed = parse_exif_datetime(value)

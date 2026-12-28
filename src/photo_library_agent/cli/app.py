@@ -1,7 +1,8 @@
-"""Typer + Rich CLI surface for Photo Library Organizer Agent (M1.1 only)."""
+"""Typer + Rich CLI surface for Photo Library Organizer Agent."""
 
 from __future__ import annotations
 
+import errno
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +13,20 @@ from pydantic import BaseModel, ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from photo_library_agent.config import RuntimeConfig
+from photo_library_agent.config import (
+    ConfigShowReport,
+    SetupResult,
+    WorkspaceNotConfiguredError,
+    WorkspaceProfile,
+    WorkspaceResolution,
+    assert_root_not_symlink_or_file,
+    default_profile_path,
+    derive_auto_data_dir,
+    load_workspace_profile,
+    parse_timezone_spec,
+    resolve_cli_workspace,
+    save_workspace_profile,
+)
 from photo_library_agent.contracts import (
     DryRunPlan,
     NeedsDateActionType,
@@ -29,10 +43,11 @@ from photo_library_agent.errors import (
     PolicyError,
     VolumeIOError,
 )
+from photo_library_agent.guardrails import GuardrailsPolicy
 
 app = typer.Typer(
     name="photo-agent",
-    help="Local-first deterministic photo and video ingestion CLI (M1.1).",
+    help="Local-first deterministic photo and video organizer CLI.",
     no_args_is_help=True,
 )
 needs_date_app = typer.Typer(
@@ -40,29 +55,75 @@ needs_date_app = typer.Typer(
     help="Inspect and resolve items waiting in _needs_date/.",
     no_args_is_help=True,
 )
+config_app = typer.Typer(
+    name="config",
+    help="Inspect resolved workspace configuration.",
+    no_args_is_help=True,
+)
 app.add_typer(needs_date_app, name="needs-date")
+app.add_typer(config_app, name="config")
 
 _stdout_console = Console()
 _stderr_console = Console(stderr=True)
 
 
 @dataclass
-class _CliState:
-    archive_root: Path
-    staging_root: Path
-    data_dir: Path
+class _CliOptions:
+    library: Path | None
+    archive_root: Path | None
+    incoming: Path | None
+    staging_root: Path | None
+    data_dir: Path | None
+    profile: Path | None
+    warned_legacy_db: bool = False
+
+
+def _get_cli_options(ctx: typer.Context) -> _CliOptions:
+    opts = ctx.obj
+    if isinstance(opts, _CliOptions):
+        return opts
+    return _CliOptions(
+        library=None,
+        archive_root=None,
+        incoming=None,
+        staging_root=None,
+        data_dir=None,
+        profile=None,
+    )
+
+
+def _resolve_workspace(ctx: typer.Context, tz: str | None = None) -> WorkspaceResolution:
+    opts = _get_cli_options(ctx)
+    return resolve_cli_workspace(
+        cli_library=opts.library,
+        cli_archive_root=opts.archive_root,
+        cli_incoming=opts.incoming,
+        cli_staging_root=opts.staging_root,
+        cli_data_dir=opts.data_dir,
+        cli_tz=tz,
+        cli_profile=opts.profile,
+    )
 
 
 def _build_core(ctx: typer.Context, tz: str | None = None) -> PhotoLibraryCore:
-    state = ctx.obj
-    assert isinstance(state, _CliState)
-    cfg = RuntimeConfig(
-        archive_root=state.archive_root,
-        staging_root=state.staging_root,
-        data_dir=state.data_dir,
-        batch_tz=tz,
-    )
-    return PhotoLibraryCore(cfg)
+    opts = _get_cli_options(ctx)
+    resolution = _resolve_workspace(ctx, tz=tz)
+    if resolution.legacy_sandbox_db_warning and not opts.warned_legacy_db:
+        _stderr_console.print(f"[yellow]WARNING:[/yellow] {resolution.legacy_sandbox_db_warning}")
+        opts.warned_legacy_db = True
+    return PhotoLibraryCore(resolution.config)
+
+
+def _merge_opt(a: Path | None, b: Path | None, label: str) -> Path | None:
+    if a is not None and b is not None:
+        if a.expanduser().resolve(strict=False) != b.expanduser().resolve(strict=False):
+            raise PolicyError(f"Conflicting values specified for {label}: {a} vs {b}")
+        if a.expanduser().is_symlink():
+            return a
+        if b.expanduser().is_symlink():
+            return b
+        return a
+    return b if b is not None else a
 
 
 def _emit_json(model: BaseModel) -> None:
@@ -150,7 +211,18 @@ def _handle_error(exc: Exception, json_mode: bool) -> int:
         ),
     ):
         exit_code = exc.exit_code
-    elif isinstance(exc, (ValueError, ValidationError, FileNotFoundError)):
+    elif isinstance(exc, OSError):
+        vol_errnos = {
+            errno.ENOSPC,
+            errno.EIO,
+            errno.EROFS,
+            errno.EACCES,
+            errno.EPERM,
+            errno.EDQUOT,
+            errno.ENXIO,
+        }
+        exit_code = 5 if exc.errno in vol_errnos else 2
+    elif isinstance(exc, (ValueError, ValidationError)):
         exit_code = 2
 
     if json_mode:
@@ -170,30 +242,269 @@ _CLI_HANDLED_ERRORS = (
     ValueError,
     ValidationError,
     FileNotFoundError,
+    OSError,
 )
 
 
 @app.callback()
 def main_callback(
     ctx: typer.Context,
+    library: Annotated[
+        Path | None,
+        typer.Option("--library", help="Path to main photo library (<ARCHIVE_ROOT>)."),
+    ] = None,
     archive_root: Annotated[
-        Path,
-        typer.Option("--archive-root", envvar="PLA_ARCHIVE_ROOT", help="Path to ARCHIVE_ROOT."),
-    ] = Path("sandbox/archive"),
+        Path | None,
+        typer.Option("--archive-root", help="Alias for --library (<ARCHIVE_ROOT>)."),
+    ] = None,
+    incoming: Annotated[
+        Path | None,
+        typer.Option("--incoming", help="Path to incoming/review workspace (<STAGING_ROOT>)."),
+    ] = None,
     staging_root: Annotated[
-        Path,
-        typer.Option("--staging-root", envvar="PLA_STAGING_ROOT", help="Path to STAGING_ROOT."),
-    ] = Path("sandbox/staging"),
+        Path | None,
+        typer.Option("--staging-root", help="Alias for --incoming (<STAGING_ROOT>)."),
+    ] = None,
     data_dir: Annotated[
-        Path,
-        typer.Option("--data-dir", envvar="PLA_DATA_DIR", help="Path to SQLite library.db dir."),
-    ] = Path("sandbox/data"),
+        Path | None,
+        typer.Option("--data-dir", help="Override SQLite library.db state directory."),
+    ] = None,
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Path to saved workspace profile.json."),
+    ] = None,
 ) -> None:
-    """Configure workspace roots for Photo Library Organizer Agent."""
-    ctx.obj = _CliState(
+    """Capture workspace CLI overrides lazily (no disk/profile mutation in callback)."""
+    ctx.obj = _CliOptions(
+        library=library,
         archive_root=archive_root,
+        incoming=incoming,
         staging_root=staging_root,
         data_dir=data_dir,
+        profile=profile,
+    )
+
+
+@app.command("setup")
+def setup_cmd(
+    ctx: typer.Context,
+    library: Annotated[
+        Path | None,
+        typer.Option("--library", help="Path to main photo library (<ARCHIVE_ROOT>)."),
+    ] = None,
+    archive_root: Annotated[
+        Path | None,
+        typer.Option("--archive-root", help="Alias for --library (<ARCHIVE_ROOT>)."),
+    ] = None,
+    incoming: Annotated[
+        Path | None,
+        typer.Option("--incoming", help="Path to incoming/review workspace (<STAGING_ROOT>)."),
+    ] = None,
+    staging_root: Annotated[
+        Path | None,
+        typer.Option("--staging-root", help="Alias for --incoming (<STAGING_ROOT>)."),
+    ] = None,
+    data_dir: Annotated[
+        Path | None,
+        typer.Option("--data-dir", help="Optional explicit SQLite library.db directory."),
+    ] = None,
+    profile: Annotated[
+        Path | None,
+        typer.Option("--profile", help="Override profile.json destination path."),
+    ] = None,
+    tz: Annotated[
+        str | None,
+        typer.Option("--tz", help="Default batch timezone (+02:00 or IANA)."),
+    ] = None,
+    clear_tz: Annotated[
+        bool,
+        typer.Option("--clear-tz", help="Explicitly clear saved default timezone."),
+    ] = False,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", help="Confirm overwrites or missing library path without prompts."),
+    ] = False,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Configure and save the local workspace profile (CR-002 / DEC-055)."""
+    try:
+        opts = _get_cli_options(ctx)
+        eff_profile = _merge_opt(opts.profile, profile, "--profile")
+        profile_path = default_profile_path(eff_profile)
+
+        root_lib = _merge_opt(opts.library, library, "--library")
+        root_arc = _merge_opt(opts.archive_root, archive_root, "--archive-root")
+        root_inc = _merge_opt(opts.incoming, incoming, "--incoming")
+        root_stg = _merge_opt(opts.staging_root, staging_root, "--staging-root")
+        root_dat = _merge_opt(opts.data_dir, data_dir, "--data-dir")
+
+        chosen_lib = _merge_opt(root_lib, root_arc, "--library / --archive-root")
+        chosen_inc = _merge_opt(root_inc, root_stg, "--incoming / --staging-root")
+
+        if tz is not None and clear_tz:
+            raise PolicyError("Cannot specify both --tz and --clear-tz.")
+        if tz is not None:
+            parse_timezone_spec(tz)
+        eff_tz = None if clear_tz else tz
+
+        if chosen_lib is None:
+            if json_output:
+                raise PolicyError("--library is required when running setup with --json.")
+            try:
+                raw_lib = typer.prompt("Photo library path (--library)")
+            except typer.Abort as exc:
+                raise PolicyError("--library is required.") from exc
+            if not raw_lib.strip():
+                raise PolicyError("--library must not be empty.")
+            chosen_lib = Path(raw_lib.strip())
+
+        if chosen_inc is None:
+            if json_output:
+                raise PolicyError("--incoming is required when running setup with --json.")
+            try:
+                raw_inc = typer.prompt("Incoming workspace path (--incoming)")
+            except typer.Abort as exc:
+                raise PolicyError("--incoming is required.") from exc
+            if not raw_inc.strip():
+                raise PolicyError("--incoming must not be empty.")
+            chosen_inc = Path(raw_inc.strip())
+
+        lib_checked = assert_root_not_symlink_or_file(chosen_lib, "library_root")
+        inc_checked = assert_root_not_symlink_or_file(chosen_inc, "incoming_root")
+        dat_checked = (
+            assert_root_not_symlink_or_file(root_dat, "data_dir") if root_dat is not None else None
+        )
+        effective_data_dir = (
+            dat_checked.resolve(strict=False)
+            if dat_checked is not None
+            else derive_auto_data_dir(lib_checked)
+        )
+        GuardrailsPolicy.validate_roots_non_overlap(lib_checked, inc_checked, effective_data_dir)
+
+        existing = load_workspace_profile(profile_path)
+        warnings: list[str] = []
+
+        if existing is not None:
+            warn_msg = f"Existing workspace profile found at {profile_path}."
+            if not yes:
+                if json_output:
+                    raise PolicyError(f"{warn_msg} Pass --yes to overwrite in --json mode.")
+                _stderr_console.print(f"[yellow]WARNING:[/yellow] {warn_msg}")
+                if not typer.confirm(f"Overwrite {profile_path}?", default=False):
+                    _stdout_console.print("Aborted before saving workspace profile.")
+                    return
+            warnings.append(f"Overwrote existing profile: {profile_path}")
+
+        if not lib_checked.exists():
+            warn_msg = f"Library directory does not exist yet: {lib_checked}"
+            if not yes:
+                if json_output:
+                    raise PolicyError(f"{warn_msg}. Pass --yes to save anyway in --json mode.")
+                _stderr_console.print(f"[yellow]WARNING:[/yellow] {warn_msg}")
+                if not typer.confirm("Save workspace profile anyway?", default=False):
+                    _stdout_console.print("Aborted before saving workspace profile.")
+                    return
+            warnings.append(warn_msg)
+
+        new_profile = WorkspaceProfile(
+            library_root=lib_checked.resolve(strict=False),
+            incoming_root=inc_checked.resolve(strict=False),
+            data_dir=dat_checked.resolve(strict=False) if dat_checked is not None else None,
+            batch_tz=eff_tz,
+        )
+        save_workspace_profile(profile_path, new_profile)
+        result = SetupResult(
+            profile_path=str(profile_path),
+            library_root=str(new_profile.library_root),
+            incoming_root=str(new_profile.incoming_root),
+            data_dir=str(effective_data_dir),
+            data_dir_auto_derived=(new_profile.data_dir is None),
+            batch_tz=new_profile.batch_tz,
+            warnings=warnings,
+        )
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+    if json_output:
+        _emit_json(result)
+    else:
+        _stdout_console.print(
+            f"Saved workspace profile: {result.profile_path}\n"
+            f"  library:  {result.library_root}\n"
+            f"  incoming: {result.incoming_root}\n"
+            f"  data_dir: {result.data_dir}"
+            + (" (auto)" if result.data_dir_auto_derived else "")
+            + (f"\n  batch_tz: {result.batch_tz}" if result.batch_tz else "")
+        )
+
+
+@config_app.command("show")
+def config_show_cmd(
+    ctx: typer.Context,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
+) -> None:
+    """Display resolved workspace configuration read-only without mutating files."""
+    opts = _get_cli_options(ctx)
+    profile_path = default_profile_path(opts.profile)
+    try:
+        profile = load_workspace_profile(profile_path)
+        profile_exists = profile is not None
+        try:
+            resolution = _resolve_workspace(ctx)
+        except WorkspaceNotConfiguredError as exc:
+            report = ConfigShowReport(
+                configured=False,
+                profile_path=str(profile_path),
+                profile_exists=profile_exists,
+                error=str(exc),
+            )
+        else:
+            GuardrailsPolicy.validate_roots_non_overlap(
+                resolution.config.archive_root,
+                resolution.config.staging_root,
+                resolution.config.data_dir,
+            )
+            report = ConfigShowReport(
+                configured=True,
+                profile_path=str(resolution.profile_path),
+                profile_exists=resolution.profile_loaded,
+                library_root=str(resolution.config.resolved_archive_root),
+                incoming_root=str(resolution.config.resolved_staging_root),
+                data_dir=str(resolution.config.resolved_data_dir),
+                data_dir_auto_derived=(resolution.data_dir_source == "auto"),
+                batch_tz=resolution.config.batch_tz,
+                sources={
+                    "library_root": resolution.library_source,
+                    "incoming_root": resolution.incoming_source,
+                    "data_dir": resolution.data_dir_source,
+                    "batch_tz": resolution.batch_tz_source,
+                },
+                legacy_sandbox_db_warning=resolution.legacy_sandbox_db_warning,
+            )
+    except _CLI_HANDLED_ERRORS as exc:
+        raise typer.Exit(code=_handle_error(exc, json_output)) from exc
+
+    if report.legacy_sandbox_db_warning:
+        _stderr_console.print(f"[yellow]WARNING:[/yellow] {report.legacy_sandbox_db_warning}")
+
+    if json_output:
+        _emit_json(report)
+        return
+
+    if not report.configured:
+        detail = f"\nDetail: {report.error}" if report.error else ""
+        _stdout_console.print(
+            f"Workspace is not configured (profile: {report.profile_path}).{detail}\n"
+            "Run 'photo-agent setup' or pass --library and --incoming."
+        )
+        return
+
+    _stdout_console.print(
+        f"Configured workspace (profile: {report.profile_path}):\n"
+        f"  library:  {report.library_root} [{report.sources.get('library_root')}]\n"
+        f"  incoming: {report.incoming_root} [{report.sources.get('incoming_root')}]\n"
+        f"  data_dir: {report.data_dir} [{report.sources.get('data_dir')}]\n"
+        f"  batch_tz: {report.batch_tz or '(host local)'} [{report.sources.get('batch_tz')}]"
     )
 
 
@@ -225,12 +536,19 @@ def reconcile_cmd(
 @app.command("index")
 def index_cmd(
     ctx: typer.Context,
+    backfill_phash: Annotated[
+        bool,
+        typer.Option(
+            "--backfill-phash",
+            help="Populate missing phash_dct64_v1 values without recomputing SHA/pixel hashes.",
+        ),
+    ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output.")] = False,
 ) -> None:
     """Index ARCHIVE_ROOT read-only into LibraryDB."""
     try:
         with _build_core(ctx) as core:
-            stats = core.index_archive()
+            stats = core.index_archive(backfill_phash=backfill_phash)
     except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
 
@@ -291,7 +609,7 @@ def ingest_cmd(
     """Generate DryRunPlan for _inbox/ and optionally confirm execution (DEC-014)."""
     try:
         with _build_core(ctx, tz=tz) as core:
-            plan = core.plan_inbox_ingest(batch_tz=tz)
+            plan = core.plan_inbox_ingest(batch_tz=core.config.batch_tz)
             _confirm_and_execute_plan(core, plan, yes=yes, json_output=json_output)
     except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc
@@ -371,6 +689,7 @@ def needs_date_resolve_cmd(
     reason: Annotated[str | None, typer.Option("--reason")] = None,
     assign_date: Annotated[str | None, typer.Option("--assign-date")] = None,
     assign_approx: Annotated[str | None, typer.Option("--assign-approx")] = None,
+    use_mtime: Annotated[bool, typer.Option("--use-mtime")] = False,
     clock_shift: Annotated[str | None, typer.Option("--clock-shift")] = None,
     tz_retag: Annotated[str | None, typer.Option("--tz-retag")] = None,
     confirm_existing: Annotated[bool, typer.Option("--confirm-existing")] = False,
@@ -379,12 +698,14 @@ def needs_date_resolve_cmd(
     yes: Annotated[bool, typer.Option("--yes")] = False,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Resolve _needs_date/ items with mandatory DryRunPlan preview (DEC-014, DEC-039)."""
+    """Resolve _needs_date/ items with mandatory DryRunPlan preview (DEC-014, DEC-039, DEC-054)."""
     provided: list[tuple[NeedsDateActionType, str | None]] = []
     if assign_date is not None:
         provided.append(("assign_date", assign_date))
     if assign_approx is not None:
         provided.append(("assign_approx", assign_approx))
+    if use_mtime:
+        provided.append(("use_mtime", None))
     if clock_shift is not None:
         provided.append(("clock_shift", clock_shift))
     if tz_retag is not None:
@@ -394,8 +715,8 @@ def needs_date_resolve_cmd(
 
     if len(provided) != 1:
         err = PolicyError(
-            "Specify exactly one of --assign-date, --assign-approx, --clock-shift, "
-            "--tz-retag, or --confirm-existing."
+            "Specify exactly one of --assign-date, --assign-approx, --use-mtime, "
+            "--clock-shift, --tz-retag, or --confirm-existing."
         )
         raise typer.Exit(code=_handle_error(err, json_output))
 
@@ -409,7 +730,9 @@ def needs_date_resolve_cmd(
 
     try:
         with _build_core(ctx, tz=tz) as core:
-            plan = core.plan_needs_date_resolution(criteria, resolution, batch_tz=tz)
+            plan = core.plan_needs_date_resolution(
+                criteria, resolution, batch_tz=core.config.batch_tz
+            )
             _confirm_and_execute_plan(core, plan, yes=yes, json_output=json_output)
     except _CLI_HANDLED_ERRORS as exc:
         raise typer.Exit(code=_handle_error(exc, json_output)) from exc

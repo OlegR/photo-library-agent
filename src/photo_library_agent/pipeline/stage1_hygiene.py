@@ -146,6 +146,7 @@ class PipelineCandidate:
     xmp_source_path: Path | None = None
     xmp_sha256: str | None = None
     pixel_hash: str | None = None
+    perceptual_hash: int | None = None
     width: int | None = None
     height: int | None = None
     tags: dict[str, object] = field(default_factory=dict)
@@ -314,6 +315,7 @@ class StagingDestinationAllocator:
             original_xmp_sha256=cand.xmp_sha256,
             file_size=cand.file_size,
             pixel_hash=cand.pixel_hash,
+            perceptual_hash=cand.perceptual_hash,
             width=cand.width,
             height=cand.height,
             exif_make=cand.exif_make,

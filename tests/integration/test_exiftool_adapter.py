@@ -120,10 +120,14 @@ def test_write_zero_files_updated_and_raw_preview_timeout(
         # Preview absent returns None; subprocess timeout translates cleanly
         assert et.extract_raw_preview(jpg) is None
 
-        def raise_timeout(*args: object, **kwargs: object) -> object:
-            raise subprocess.TimeoutExpired(cmd=["exiftool"], timeout=1.0)
+        real_wait = subprocess.Popen.wait
 
-        monkeypatch.setattr(subprocess, "run", raise_timeout)
+        def raise_timeout(self: subprocess.Popen[bytes], *args: object, **kwargs: object) -> int:
+            if "-b" in getattr(self, "args", ()):
+                raise subprocess.TimeoutExpired(cmd=["exiftool"], timeout=1.0)
+            return int(real_wait(self, *args, **kwargs))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(subprocess.Popen, "wait", raise_timeout)
         with pytest.raises(ExifToolCorruptedFileError, match="timed out"):
             et.extract_raw_preview(jpg)
 

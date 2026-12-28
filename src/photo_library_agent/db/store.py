@@ -27,6 +27,9 @@ from photo_library_agent.contracts import (
     PlanMode,
     PlannedActionType,
     PlanStatus,
+    PreferenceKey,
+    PreferenceRecord,
+    PreferenceUpdatedBy,
     StagingJournalRecord,
 )
 from photo_library_agent.db.schema import ensure_schema
@@ -49,7 +52,7 @@ class LibraryDB:
         self._tx_depth = 0
 
     def connect(self) -> sqlite3.Connection:
-        """Open connection with ADR-001 PRAGMAs and ensure schema_version = 1."""
+        """Open connection with ADR-001 PRAGMAs and ensure schema_version = 2."""
         if self._conn is not None:
             return self._conn
         self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -275,6 +278,56 @@ class LibraryDB:
                 )
                 deleted += cur.rowcount
         return deleted
+
+    def reset_perceptual_hashes_for_algo(self, algo_version: str) -> tuple[int, int]:
+        """Clear stale perceptual_hash values and record active algo version atomically."""
+        with self.transaction() as conn:
+            arch_cur = conn.execute(
+                "UPDATE archive_items SET perceptual_hash = NULL WHERE perceptual_hash IS NOT NULL"
+            )
+            nd_cur = conn.execute(
+                "UPDATE staging_journal SET perceptual_hash = NULL "
+                "WHERE execution_state = 'NEEDS_DATE' AND perceptual_hash IS NOT NULL"
+            )
+            conn.execute(
+                "UPDATE index_metadata SET perceptual_hash_algo_version = ? WHERE id = 1",
+                (algo_version,),
+            )
+            return arch_cur.rowcount, nd_cur.rowcount
+
+    def list_archive_photo_paths_missing_phash(self) -> list[tuple[str, str]]:
+        """Return (rel_path, format_ext) for readable archive photos lacking perceptual_hash."""
+        rows = self.conn.execute(
+            "SELECT path, format_ext FROM archive_items "
+            "WHERE media_type = 'photo' AND is_unreadable = 0 AND perceptual_hash IS NULL "
+            "ORDER BY path"
+        ).fetchall()
+        return [(str(row["path"]), str(row["format_ext"])) for row in rows]
+
+    def update_archive_perceptual_hashes_batch(
+        self, updates: Sequence[tuple[int | None, str]]
+    ) -> int:
+        """Persist (perceptual_hash, path) pairs in a single transaction."""
+        if not updates:
+            return 0
+        with self.transaction() as conn:
+            cur = conn.executemany(
+                "UPDATE archive_items SET perceptual_hash = ? WHERE path = ?",
+                updates,
+            )
+            return cur.rowcount
+
+    def mark_archive_item_unreadable(
+        self, path: str, error_note: str, updated_at: str | None = None
+    ) -> None:
+        """Flag archive_items row unreadable without modifying <ARCHIVE_ROOT>."""
+        ts = updated_at or utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE archive_items SET is_unreadable = 1, error_note = ?, "
+                "perceptual_hash = NULL, updated_at = ? WHERE path = ?",
+                (error_note, ts, path),
+            )
 
     def get_folder_cursor(self, folder_key: str) -> FolderCursorRecord | None:
         row = self.conn.execute(
@@ -559,6 +612,78 @@ class LibraryDB:
                 f"DELETE FROM staging_journal WHERE execution_state IN ({placeholders})",
                 tuple(states),
             )
+            return cur.rowcount
+
+    def list_needs_date_missing_phash(self) -> list[StagingJournalRecord]:
+        """Return active NEEDS_DATE media rows needing perceptual_hash backfill."""
+        rows = self.conn.execute(
+            "SELECT * FROM staging_journal "
+            "WHERE execution_state = 'NEEDS_DATE' AND item_type = 'MEDIA' "
+            "AND perceptual_hash IS NULL ORDER BY created_at, item_id"
+        ).fetchall()
+        return [_row_to_journal(row) for row in rows]
+
+    def update_staging_journal_perceptual_hashes_batch(
+        self, updates: Sequence[tuple[int | None, str, str]]
+    ) -> int:
+        """Persist (perceptual_hash, updated_at, item_id) pairs on staging_journal."""
+        if not updates:
+            return 0
+        with self.transaction() as conn:
+            cur = conn.executemany(
+                "UPDATE staging_journal SET perceptual_hash = ?, updated_at = ? WHERE item_id = ?",
+                updates,
+            )
+            return cur.rowcount
+
+    def list_preference_rows(self) -> list[PreferenceRecord]:
+        """Return persisted preference_memory overrides ordered by key."""
+        rows = self.conn.execute(
+            "SELECT key, value, updated_at, updated_by FROM preference_memory ORDER BY key"
+        ).fetchall()
+        return [
+            PreferenceRecord(
+                key=cast(PreferenceKey, row["key"]),
+                value=float(row["value"]),
+                updated_at=str(row["updated_at"]),
+                updated_by=cast(PreferenceUpdatedBy, row["updated_by"]),
+            )
+            for row in rows
+        ]
+
+    def upsert_preference_row(
+        self,
+        key: PreferenceKey,
+        value: float,
+        updated_by: PreferenceUpdatedBy,
+        updated_at: str | None = None,
+    ) -> PreferenceRecord:
+        """Insert or update a persisted preference_memory row."""
+        ts = updated_at or utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO preference_memory (key, value, updated_at, updated_by)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """,
+                (key, float(value), ts, updated_by),
+            )
+        return PreferenceRecord(key=key, value=float(value), updated_at=ts, updated_by=updated_by)
+
+    def delete_preference_row(self, key: PreferenceKey) -> bool:
+        """Delete a single persisted preference override; return True if a row existed."""
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM preference_memory WHERE key = ?", (key,))
+            return cur.rowcount > 0
+
+    def clear_preference_rows(self) -> int:
+        """Delete all persisted preference overrides."""
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM preference_memory")
             return cur.rowcount
 
     def delete_staging_journal_row(self, item_id: str) -> None:
