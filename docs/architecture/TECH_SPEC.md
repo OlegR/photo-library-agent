@@ -78,7 +78,7 @@ photo-library-agent/
 ├── uv.lock
 ├── .github/workflows/
 │   ├── privacy-guard.yml              # Active CI: gitleaks full-history + scripts/privacy_check.py
-│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-15 (ffmpeg added in M1.2)
+│   └── ci.yml                         # [M1.1+] Public CI: ubuntu-latest + macos-15 (exiftool + ffmpeg/ffprobe installed)
 ├── .githooks/
 │   ├── pre-commit                     # Local hook: scripts/privacy_check.py --staged
 │   └── pre-push                       # Local hook: full scripts/privacy_check.py (+ local gitleaks if installed)
@@ -87,12 +87,13 @@ photo-library-agent/
 │   └── architecture/                  # TECH_SPEC.md, DIAGRAMS.md, adr/ADR-001..005.md, EVALS.md, audit_report.md
 ├── src/photo_library_agent/
 │   ├── __init__.py
-│   ├── config.py                      # RuntimeConfig + CR-002 workspace profile/auto data_dir resolution (no sandbox/* default)
+│   ├── config.py                      # RuntimeConfig (incl. PLA_VLM_URL/PLA_VLM_MODEL/PLA_VLM_ENABLED/vlm_timeout_sec) + CR-002 profile/auto data_dir resolution (no sandbox/* default)
 │   ├── contracts.py                   # Pydantic v2 DTOs (IndexStats, DryRunPlan, NeedsDateBatch, ExecutionResult...)
 │   ├── core.py                        # PhotoLibraryCore facade + ProgressEvent emitter (calls planner directly)
 │   ├── errors.py                      # Shared exception hierarchy (PolicyError, LockBusyError, PlanStaleError, ConflictAbortError, ExternalToolError, VolumeIOError)
 │   ├── guardrails/
-│   │   └── policy.py                  # Unified GuardrailsPolicy (PathSandbox, flock, StalenessGuard)
+│   │   ├── __init__.py                # Guardrails package exports
+│   │   └── policy.py                  # Unified GuardrailsPolicy (PathSandbox, flock, StalenessGuard, preference clamps, loopback URL guard)
 │   ├── db/
 │   │   ├── schema.py                  # Forward-only SQL migrations (v1 M1.1 5 tables; [M1.2 v2 preference_memory])
 │   │   └── store.py                   # Unified LibraryDB store + transaction() (BEGIN IMMEDIATE)
@@ -109,6 +110,7 @@ photo-library-agent/
 │   │   ├── stage8_execute.py          # StagingTxManager: DryRunPlan execute, DEC-030 fallback, error isolation
 │   │   └── crash_reconcile.py         # Crash-Reconcile First Steps 0–3
 │   ├── tools/
+│   │   ├── _proc.py                   # Bounded subprocess runner (shell=False, streaming caps, explicit timeouts)
 │   │   ├── magic_bytes.py             # Pure-Python 4 KB header prefilter + defusedxml (10 MB XMP cap + deep TIFF/MOV check)
 │   │   ├── exiftool_adapter.py        # Single persistent -stay_open True process + error classifier
 │   │   ├── media_decoder.py           # Pillow + pillow-heif + RAW preview + [M1.2] phash_dct64_v1 & Laplacian
@@ -505,7 +507,7 @@ Every file in `_inbox/` passes through a lightweight (~60-line) 4 KB header pref
   - `confirm_existing`: Strictly rejected if `missing_date`, `zero_date`, `future_date`, or `1970`/`1904` `epoch_reset` in `anomaly_reasons[]`, OR `pre_1995` without `--confirm-pre-1995`, OR `web_export_chaos` lacking valid `EXIF:DateTimeOriginal` (photo) / container tag (video). Triggers **Staged Write** whenever (a) any active anomaly requires tag alignment (`photo |DTO - CreateDate| > 24h` `tag_discrepancy`, video `tag_discrepancy`, or `web_export_chaos` with valid `DTO`/container tag on non-`RAW`; or `RAW` `tag_discrepancy` / `web_export_chaos` when `xmp_source_path IS NOT NULL` per `domain_rules.md §4.3`) OR (b) `date_source` requires deferred write (`filename_parsed`, `inherited_raw`, `internal_xmp`, `sidecar_xmp`, UTC/naive video, or `.avi`/`.mpg`/`.mpeg` lacking matching explicit-offset `.xmp`); otherwise **Direct Move** (including non-`RAW` `|EXIF - filename| > 24h` without internal tag conflict or deferred write, `batch_outlier`, `tz_drift`, confirmed `pre_1995`, `1980`/`2000`, and `RAW` `tag_discrepancy`/`web_export_chaos` without `xmp_source_path`).
 
 ### 6.6 Stage 5b, Stage 6 (`6a → 6b → 6c`) & Stage 7 (M1.2)
-- **M1.2 Lazy Backfill for `NEEDS_DATE` Rows:** Before running `Stage 5b` or `Step 6b`, lazily compute and persist `phash_dct64_v1` (`staging_journal.perceptual_hash`) for any existing `NEEDS_DATE` row created under M1.1 where `perceptual_hash IS NULL` (skipping valid `RAW` without embedded preview per `DEC-049`; isolating corrupt previews to `_review/corrupted/`).
+- **M1.2 Lazy Backfill for `NEEDS_DATE` Rows:** Before running `Stage 5b` or `Step 6b`, lazily compute and persist `phash_dct64_v1` (`staging_journal.perceptual_hash`) for any existing `NEEDS_DATE` row created under M1.1 where `perceptual_hash IS NULL` (`index_archive(backfill_phash=True)` skips corrupt previews read-only without mutating files; `plan_inbox`/`plan_reentry` `populate_missing_needs_date_phashes` isolates corrupt existing `_needs_date/` payloads to `_review/corrupted/` while leaving previewless `RAW`s undisturbed per `DEC-049`).
 - **Stage 5b:** Runs ONLY on `INBOX` runs for Tier 1/2 items slated for `_needs_date/` against `<ARCHIVE_ROOT>`, existing `_needs_date/`, and other Tier 1/2 `_inbox/` items (`Step 6b` handles Tier 1/2 ↔ dated `_inbox/` after `Step 6a`).
 - **Stage 6a (Intra-Batch Bursts):** Active-batch clean non-approx photos (`exact`, `filename_parsed`, `shifted_clock` only — excluding `manual_mtime` save-time resolutions per `DEC-054`; standalone `RAW` via embedded preview; skip `RAW` with absent preview). Sort by `(utc_or_local_ts, int_subsec_or_0, natural_filename)`. Chain consecutive items `(i, i+1)` sharing `(Make, Model)` (or `"unknown_device"` + normalized `long x short`) with `Δt <= 5.0s` AND `phash_similarity(i, i+1) >= burst_similarity_threshold`. Emit clusters with `len >= 2`.
 - **Stage 6b (Symmetric Global Variants):** Evaluate ALL active items (outside-burst dated, individual burst frames, surviving Tier 1/2) symmetrically against `<ARCHIVE_ROOT>`, `remaining _needs_date/`, and other active items (explicitly skipping pairs inside the **same** `Step 6a` burst cluster and exempting incoming `.jpg`/`.jpeg`/`.heic`/`.heif` matching archived `RAW` per `DEC-051`) at `phash_similarity >= variant_similarity_threshold`. Winner priority within staging: `(width * height) → (HEIC == PNG == TIFF > JPEG > RAW) → EXIF score → byte_size → -filename`.
@@ -600,5 +602,6 @@ Because `photo-library-agent` is a **Public** GitHub repository:
 1. **Zero Personal Artifacts Rule:** `.gitignore` ignores `sandbox/`, `photo_sandbox/`, `*.db`/`*.db-wal`/`*.db-shm`/`*.db-journal`/`*.sqlite*`, `.agent.lock`, `.tmp_staging/`, `.__agent_*.partial`, `.env*`, and all 18 media extensions + `.xmp`/`.aae` (lowercase & uppercase). Automated `tests/` generate all test images/metadata/sidecars programmatically in `tmp_path` (`tests/fixtures/` holds Python factories only, zero binary photos).
 2. **Code DoD per PR:** `ruff format --check` + `ruff check` + `mypy --strict` + `pytest` + security/hygiene scan (verify no tracked media/db/secret tokens).
 3. **GitHub Actions CI (`.github/workflows/ci.yml`):**
-   - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version), and `ffmpeg` (`ffmpeg`/`ffprobe` in M1.2); logs `exiftool -ver` and `ffmpeg -version`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
-   - **Job 2 (`macos-ci` on `macos-15`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline), and `ffmpeg` (`ffmpeg`/`ffprobe` in M1.2); logs `exiftool -ver` and `ffmpeg -version`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool`, and `ffmpeg` integration).
+   - **Job 1 (`linux-ci` on `ubuntu-latest`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version), and `ffmpeg` (`ffmpeg`/`ffprobe`); logs `exiftool -ver` and `ffmpeg -version`; runs `ruff`, `mypy --strict`, full `pytest` suite, and tracked-file privacy/secret guard check.
+   - **Job 2 (`macos-ci` on `macos-15`):** Installs `uv`, `exiftool` (Homebrew `>= 13.59` baseline), and `ffmpeg` (`ffmpeg`/`ffprobe`); logs `exiftool -ver` and `ffmpeg -version`; runs full `pytest` suite verifying Apple Silicon/macOS filesystem behavior (`APFS`, Unicode NFD/NFC Ukrainian month names `Січень`..`Грудень`, `flock`, `pillow-heif`, `exiftool`, and `ffmpeg` integration).
+   - **M1.2 Runtime Configuration Envvars:** `PLA_VLM_URL` (default `http://127.0.0.1:11434`, strict loopback-only), `PLA_VLM_MODEL` (provisional default `qwen3-vl:2b`, pending `EVALS.md §4.3`), `PLA_VLM_ENABLED` (default enabled), and `RuntimeConfig.vlm_timeout_sec` (`30.0s`).

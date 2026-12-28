@@ -149,10 +149,12 @@ def test_cli_reconcile_index_ingest_and_apply_exit_codes(tmp_path: Path) -> None
 def test_cli_needs_date_list_resolve_and_exit_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PLA_VLM_ENABLED", "0")
     cfg = RuntimeConfig(
         archive_root=tmp_path / "archive",
         staging_root=tmp_path / "staging",
         data_dir=tmp_path / "data",
+        vlm_enabled=False,
     )
     cfg.archive_root.mkdir()
     cfg.needs_date_dir.mkdir(parents=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import math
 import os
 import stat
 import uuid
@@ -12,10 +13,13 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-from photo_library_agent.config import RuntimeConfig
+from photo_library_agent.config import RuntimeConfig, validate_loopback_http_url
 from photo_library_agent.contracts import (
     DryRunPlan,
     PlanMode,
+    PreferenceKey,
+    PreferenceRecord,
+    PreferenceSnapshot,
     ScopedFileSnapshot,
     is_os_junk,
     normalize_nfc_casefold,
@@ -31,6 +35,8 @@ from photo_library_agent.errors import (
 )
 
 __all__ = [
+    "CLAMP_BOUNDS",
+    "DEFAULT_PREFERENCES",
     "ConflictAbortError",
     "ExternalToolError",
     "GuardrailsPolicy",
@@ -39,6 +45,22 @@ __all__ = [
     "PolicyError",
     "VolumeIOError",
 ]
+
+DEFAULT_PREFERENCES: dict[PreferenceKey, float] = {
+    "blur_laplacian_threshold": 100.0,
+    "exposure_clip_ratio": 0.85,
+    "variant_similarity_threshold": 0.90,
+    "burst_similarity_threshold": 0.92,
+}
+
+CLAMP_BOUNDS: dict[PreferenceKey, tuple[float, float]] = {
+    "blur_laplacian_threshold": (30.0, 250.0),
+    "exposure_clip_ratio": (0.70, 0.95),
+    "variant_similarity_threshold": (0.80, 0.96),
+    "burst_similarity_threshold": (0.82, 0.97),
+}
+
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _VOLUME_IO_ERRNOS = frozenset(
     {
@@ -129,6 +151,73 @@ class GuardrailsPolicy:
                 f"File path {resolved_path} must be inside root directory {resolved_root}."
             )
         return resolved_path
+
+    @staticmethod
+    def validate_preference_key(key: str) -> PreferenceKey:
+        """Ensure key is a recognized M1.2 preference threshold key."""
+        for valid_key in CLAMP_BOUNDS:
+            if key == valid_key:
+                return valid_key
+        supported = ", ".join(sorted(CLAMP_BOUNDS))
+        raise PolicyError(f"Unknown preference key {key!r}; expected one of: {supported}.")
+
+    @staticmethod
+    def clamp_preference_value(key: PreferenceKey, value: float) -> float:
+        """Clamp persisted threshold value safely inside CLAMP_BOUNDS."""
+        lo, hi = CLAMP_BOUNDS[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return DEFAULT_PREFERENCES[key]
+        fval = float(value)
+        if not math.isfinite(fval):
+            return DEFAULT_PREFERENCES[key]
+        return float(min(hi, max(lo, fval)))
+
+    @classmethod
+    def validate_preference_write(cls, key: str, value: float) -> tuple[PreferenceKey, float]:
+        """Fail fast with PolicyError if key is invalid or proposed value exits CLAMP_BOUNDS."""
+        typed_key = cls.validate_preference_key(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise PolicyError(f"Preference {typed_key} requires a finite numeric value.")
+        fval = float(value)
+        if not math.isfinite(fval):
+            raise PolicyError(f"Preference {typed_key} cannot be NaN or infinite.")
+        lo, hi = CLAMP_BOUNDS[typed_key]
+        if fval < lo or fval > hi:
+            raise PolicyError(
+                f"Preference {typed_key}={fval} outside safe Guardrails bounds [{lo}, {hi}]."
+            )
+        return typed_key, fval
+
+    @classmethod
+    def resolve_preference_snapshot(cls, rows: Iterable[PreferenceRecord]) -> PreferenceSnapshot:
+        """Merge SQLite overrides onto defaults with defensive clamping against DB tampering."""
+        resolved: dict[PreferenceKey, float] = dict(DEFAULT_PREFERENCES)
+        clamped_records: list[PreferenceRecord] = []
+        for rec in rows:
+            if rec.key not in CLAMP_BOUNDS:
+                continue
+            clamped = cls.clamp_preference_value(rec.key, rec.value)
+            resolved[rec.key] = clamped
+            clamped_records.append(
+                PreferenceRecord(
+                    key=rec.key,
+                    value=clamped,
+                    updated_at=rec.updated_at,
+                    updated_by=rec.updated_by,
+                )
+            )
+        return PreferenceSnapshot(
+            blur_laplacian_threshold=resolved["blur_laplacian_threshold"],
+            exposure_clip_ratio=resolved["exposure_clip_ratio"],
+            variant_similarity_threshold=resolved["variant_similarity_threshold"],
+            burst_similarity_threshold=resolved["burst_similarity_threshold"],
+            records=clamped_records,
+        )
+
+    @staticmethod
+    def validate_loopback_vlm_url(raw_url: str) -> str:
+        """Enforce unconditional loopback-only Ollama HTTP endpoint (ADR-005 / DEC-036)."""
+        return validate_loopback_http_url(raw_url)
 
     @contextmanager
     def acquire_flock(self) -> Iterator[None]:

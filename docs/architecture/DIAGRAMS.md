@@ -242,8 +242,11 @@ classDiagram
         <<PolicyProxy>>
         +validate_roots_non_overlap()
         +acquire_flock() FileLock
-        +verify_staleness(plan) void
-        +clamp_or_raise_M12(key, value) float
+        +verify_and_lock_plan(db, plan_token, now) DryRunPlan
+        +validate_preference_write(key, value) tuple
+        +clamp_preference_value(key, value) float
+        +resolve_preference_snapshot(rows) PreferenceSnapshot
+        +validate_loopback_vlm_url(raw_url) str
     }
 
     class DryRunPlan {
@@ -311,9 +314,14 @@ classDiagram
         +compute_pixel_hash_and_dims(path, include_phash) DecodedImageInfo
         +decode_pixel_hashes_batch(paths, include_phash) dict
         +compute_phash_dct64_v1(path) DecodedPhashInfo
+        +decode_phash_batch(paths) dict
         +extract_raw_preview_and_phash(raw_path, exiftool) DecodedPhashInfo
+        +iter_hamming_similarity_chunks(queries, corpus, chunk_size) Iterator
         +chunked_hamming_similarity(queries, corpus, chunk_size) ndarray
-        +score_blur_exposure_M12(img) QualityMetrics
+        +compute_quality_metrics(path, is_raw, exiftool) QualityMetrics
+        +compute_quality_metrics_from_rgb(rgb_img) QualityMetrics
+        +encode_image_for_vlm(path, is_raw, exiftool, max_edge_px) str
+        +encode_jpeg_bytes_for_vlm(data, source_label, max_edge_px) str
     }
 
     class VideoAdapter {
@@ -340,13 +348,22 @@ classDiagram
         <<SQLiteWALStore>>
         +transaction() ContextManager
         +upsert_archive_item(row)
+        +load_archive_comparison_table() ArchiveComparisonTable
+        +build_archive_comparison_table(items) ArchiveComparisonTable
+        +list_archive_photo_paths_missing_phash() list
+        +update_archive_perceptual_hashes_batch(updates) int
+        +mark_archive_item_unreadable(path, error_note)
         +upsert_staging_journal(row)
+        +list_needs_date_missing_phash() list
+        +update_staging_journal_perceptual_hashes_batch(updates) int
         +list_approx_archive_items() list
         +get_folder_cursor(key)
         +save_dry_run_plan(plan)
         +reset_perceptual_hashes_for_algo(algo)
         +list_preference_rows()
         +upsert_preference_row(key, value, updated_by)
+        +delete_preference_row(key) bool
+        +clear_preference_rows() int
     }
 
     TyperCLI --> PhotoLibraryCore

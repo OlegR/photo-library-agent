@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -12,9 +13,13 @@ from photo_library_agent.contracts import (
     ArchiveItemRecord,
     PlannedAction,
     ProgressEvent,
+    ReviewBucket,
     StagingJournalRecord,
     normalize_nfc_casefold,
 )
+from photo_library_agent.db.store import LibraryDB, utc_now_iso
+from photo_library_agent.errors import VolumeIOError
+from photo_library_agent.pipeline.naming import is_safe_regular_file
 from photo_library_agent.pipeline.stage1_hygiene import (
     PipelineCandidate,
     StagingDestinationAllocator,
@@ -23,10 +28,17 @@ from photo_library_agent.pipeline.stage1_hygiene import (
     parse_gps_pair,
 )
 from photo_library_agent.pipeline.stage5_dates import TIER1_ANOMALIES, extract_candidate_date
+from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
+from photo_library_agent.tools.magic_bytes import PHOTO_EXTS, RAW_EXTS
 from photo_library_agent.tools.media_decoder import (
+    CorruptedImageError,
     DecodedImageInfo,
+    DecodedPhashInfo,
+    decode_phash_batch,
     decode_pixel_hashes_batch,
+    extract_raw_preview_and_phash,
     is_pixel_hash_supported,
+    uint64_to_int64,
 )
 
 
@@ -71,16 +83,27 @@ def compute_pixel_hashes_and_exif_scores(
     *,
     batch_tz: str | None,
     now_utc: datetime | None = None,
+    include_phash: bool = False,
+    exiftool: ExifToolBatchAdapter | None = None,
     on_progress: Callable[[ProgressEvent], None] | None = None,
 ) -> list[PipelineCandidate]:
-    """Decode standard images for pixel_hash_v1 and compute EXIF scores cleanly."""
+    """Decode standard images (+ optional M1.2 pHash & RAW previews) and EXIF scores."""
     need_hash_paths = [
         cand.current_path
         for cand in candidates
         if is_pixel_hash_supported(cand.format_ext)
-        and (cand.pixel_hash is None or cand.width is None or cand.height is None)
+        and (
+            cand.pixel_hash is None
+            or cand.width is None
+            or cand.height is None
+            or (include_phash and cand.perceptual_hash is None)
+        )
     ]
-    decoded_map = decode_pixel_hashes_batch(need_hash_paths) if need_hash_paths else {}
+    decoded_map = (
+        decode_pixel_hashes_batch(need_hash_paths, include_phash=include_phash)
+        if need_hash_paths
+        else {}
+    )
 
     survivors: list[PipelineCandidate] = []
     total = len(candidates)
@@ -96,7 +119,10 @@ def compute_pixel_hashes_and_exif_scores(
                 )
             )
         if is_pixel_hash_supported(cand.format_ext) and (
-            cand.pixel_hash is None or cand.width is None or cand.height is None
+            cand.pixel_hash is None
+            or cand.width is None
+            or cand.height is None
+            or (include_phash and cand.perceptual_hash is None)
         ):
             decoded_res = decoded_map[cand.current_path]
             if not isinstance(decoded_res, DecodedImageInfo):
@@ -109,6 +135,25 @@ def compute_pixel_hashes_and_exif_scores(
             cand.pixel_hash = decoded_res.pixel_hash
             cand.width = decoded_res.width
             cand.height = decoded_res.height
+            if include_phash and decoded_res.perceptual_hash_u64 is not None:
+                cand.perceptual_hash = uint64_to_int64(decoded_res.perceptual_hash_u64)
+        elif include_phash and cand.format_ext in RAW_EXTS and cand.perceptual_hash is None:
+            try:
+                raw_info = extract_raw_preview_and_phash(cand.current_path, exiftool=exiftool)
+            except VolumeIOError:
+                raise
+            except CorruptedImageError as exc:
+                review_actions.append(
+                    allocator.allocate_quarantine_for_candidate(
+                        cand, "corrupted", f"raw_preview_corrupted: {exc}"
+                    )
+                )
+                continue
+            if raw_info is not None:
+                cand.perceptual_hash = uint64_to_int64(raw_info.perceptual_hash_u64)
+                if cand.width is None or cand.height is None:
+                    cand.width = raw_info.width
+                    cand.height = raw_info.height
 
         ext_info = extract_candidate_date(cand, batch_tz=batch_tz, now_utc=now_utc)
         cand.exif_completeness_score = compute_exif_completeness_score(
@@ -118,6 +163,93 @@ def compute_pixel_hashes_and_exif_scores(
         )
         survivors.append(cand)
     return survivors
+
+
+def populate_missing_needs_date_phashes(
+    rows: Sequence[StagingJournalRecord],
+    config: RuntimeConfig,
+    db: LibraryDB,
+    exiftool: ExifToolBatchAdapter,
+    *,
+    allocator: StagingDestinationAllocator | None = None,
+    review_actions: list[PlannedAction] | None = None,
+    referenced_needs_date_paths: list[Path] | None = None,
+    quarantined_needs_date_ids: set[str] | None = None,
+) -> list[StagingJournalRecord]:
+    """Lazily backfill phash_dct64_v1 on M1.1 NEEDS_DATE rows; isolate corrupt payloads."""
+    needs_dir = config.needs_date_dir
+    self_rows: list[tuple[StagingJournalRecord, Path]] = []
+    raw_rows: list[tuple[StagingJournalRecord, Path]] = []
+    for row in rows:
+        if row.perceptual_hash is not None:
+            continue
+        if quarantined_needs_date_ids is not None and row.item_id in quarantined_needs_date_ids:
+            continue
+        cur_p = Path(row.current_path)
+        ext = cur_p.suffix.lower()
+        if ext not in PHOTO_EXTS or not is_safe_regular_file(cur_p, needs_dir):
+            continue
+        if ext in RAW_EXTS:
+            raw_rows.append((row, cur_p))
+        elif is_pixel_hash_supported(ext):
+            self_rows.append((row, cur_p))
+
+    if not self_rows and not raw_rows:
+        return list(rows)
+
+    def _isolate_corrupt_nd(row: StagingJournalRecord, reason: str) -> None:
+        if (
+            allocator is None
+            or review_actions is None
+            or referenced_needs_date_paths is None
+            or quarantined_needs_date_ids is None
+        ):
+            return
+        if row.item_id in quarantined_needs_date_ids:
+            return
+        quarantined_needs_date_ids.add(row.item_id)
+        quarantine_existing_needs_date_row(
+            row,
+            config,
+            allocator,
+            review_actions,
+            referenced_needs_date_paths,
+            bucket="corrupted",
+            reason=reason,
+        )
+
+    computed_by_id: dict[str, int] = {}
+    if self_rows:
+        phash_map = decode_phash_batch([p for _r, p in self_rows])
+        for row, p in self_rows:
+            res = phash_map[p]
+            if isinstance(res, DecodedPhashInfo):
+                computed_by_id[row.item_id] = uint64_to_int64(res.perceptual_hash_u64)
+            else:
+                _isolate_corrupt_nd(row, f"needs_date_backfill_corrupt: {res}")
+
+    for row, p in raw_rows:
+        try:
+            raw_info = extract_raw_preview_and_phash(p, exiftool=exiftool)
+        except VolumeIOError:
+            raise
+        except CorruptedImageError as exc:
+            _isolate_corrupt_nd(row, f"needs_date_backfill_raw_corrupt: {exc}")
+            raw_info = None
+        if raw_info is not None:
+            computed_by_id[row.item_id] = uint64_to_int64(raw_info.perceptual_hash_u64)
+
+    if computed_by_id:
+        now_ts = utc_now_iso()
+        db.update_staging_journal_perceptual_hashes_batch(
+            [(ph_i64, now_ts, item_id) for item_id, ph_i64 in computed_by_id.items()]
+        )
+    return [
+        row.model_copy(update={"perceptual_hash": computed_by_id[row.item_id]})
+        if row.item_id in computed_by_id
+        else row
+        for row in rows
+    ]
 
 
 def _dedup_tie_sort_key(cand: PipelineCandidate) -> tuple[int, int, str, str]:
@@ -220,7 +352,7 @@ def quarantine_existing_needs_date_row(
     review_actions: list[PlannedAction],
     referenced_needs_date_paths: list[Path],
     *,
-    bucket: str,
+    bucket: ReviewBucket,
     reason: str,
 ) -> None:
     """Emit PlannedAction moving an existing NEEDS_DATE row (+ bound .xmp) into _review/*."""
@@ -234,7 +366,6 @@ def quarantine_existing_needs_date_row(
     media_dst, xmp_dst = allocator.allocate_staging_pair(
         bucket_dir, cur_p.name, row.original_sha256, row.original_xmp_sha256
     )
-    import json
 
     review_actions.append(
         PlannedAction(
@@ -246,7 +377,7 @@ def quarantine_existing_needs_date_row(
             xmp_source_path=row.xmp_source_path,
             xmp_target_path=str(xmp_dst) if xmp_dst else None,
             planned_action="QUARANTINE",
-            review_bucket=bucket,  # type: ignore[arg-type]
+            review_bucket=bucket,
             needs_date_batch_id=row.needs_date_batch_id,
             original_inbox_folder=row.original_inbox_folder,
             anomaly_reasons=list(json.loads(row.anomaly_reasons_json)),
@@ -256,6 +387,7 @@ def quarantine_existing_needs_date_row(
             original_xmp_sha256=row.original_xmp_sha256,
             file_size=row.file_size,
             pixel_hash=row.pixel_hash,
+            perceptual_hash=row.perceptual_hash,
             width=row.width,
             height=row.height,
             exif_make=row.exif_make,

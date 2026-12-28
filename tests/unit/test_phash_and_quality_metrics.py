@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import io
 from pathlib import Path
@@ -9,7 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from photo_library_agent.contracts import ArchiveItemRecord
 from photo_library_agent.db import LibraryDB
@@ -20,10 +21,13 @@ from photo_library_agent.tools.media_decoder import (
     PHASH_ALGO_VERSION,
     CorruptedImageError,
     DecodedPhashInfo,
+    QualityMetrics,
     chunked_hamming_similarity,
     compute_phash_dct64_v1,
     compute_phash_from_bytes,
+    compute_quality_metrics,
     decode_phash_batch,
+    encode_image_for_vlm,
     extract_raw_preview_and_phash,
     int64_to_uint64,
     iter_hamming_similarity_chunks,
@@ -317,3 +321,138 @@ def test_phash_alpha_compositing_decompression_bomb_rawpy_bitmap_and_volume_io(
         p.write_bytes(small_bytes)
     with pytest.raises(VolumeIOError, match="pool EIO"):
         decode_phash_batch(batch_10)
+
+
+def test_quality_metrics_laplacian_blur_downscale_and_rec601_exposure(tmp_path: Path) -> None:
+    # Sharp high-contrast pattern at 1600x1200 (downscaled to 1024x768) vs heavy Gaussian blur.
+    yy, xx = np.indices((1200, 1600))
+    sharp_arr = np.where(((yy // 8 + xx // 8) % 2) == 0, 220, 40).astype(np.uint8)
+    sharp_rgb = np.stack([sharp_arr, sharp_arr, sharp_arr], axis=-1)
+    sharp_img = Image.fromarray(sharp_rgb, mode="RGB")
+    sharp_p = tmp_path / "sharp_hi.jpg"
+    sharp_img.save(sharp_p, format="JPEG", quality=95)
+
+    blurry_img = sharp_img.filter(ImageFilter.GaussianBlur(radius=16))
+    blurry_p = tmp_path / "blurry_hi.jpg"
+    blurry_img.save(blurry_p, format="JPEG", quality=95)
+
+    q_sharp = compute_quality_metrics(sharp_p)
+    q_blur = compute_quality_metrics(blurry_p)
+    assert isinstance(q_sharp, QualityMetrics) and isinstance(q_blur, QualityMetrics)
+    assert (q_sharp.width, q_sharp.height) == (1600, 1200)
+    assert q_sharp.blur_laplacian_score > 250.0
+    assert q_blur.blur_laplacian_score < 30.0
+    assert q_sharp.exposure_clip_ratio < 0.05
+
+    # Small crisp image (400x300 <= 1024px) must NOT be upscaled; uniform blur stays low.
+    small_arr = np.where(
+        ((np.indices((300, 400))[0] + np.indices((300, 400))[1]) % 2) == 0, 210, 35
+    )
+    small_rgb = np.stack([small_arr, small_arr, small_arr], axis=-1).astype(np.uint8)
+    small_p = tmp_path / "small_sharp.png"
+    Image.fromarray(small_rgb, mode="RGB").save(small_p, format="PNG")
+    q_small = compute_quality_metrics(small_p)
+    assert q_small is not None and (q_small.width, q_small.height) == (400, 300)
+    assert q_small.blur_laplacian_score > 1000.0
+
+    # Normal dark night scene (Y around 25, well above Y<=10) must NOT be flagged as black clip.
+    night_arr = np.full((200, 300, 3), 26, dtype=np.uint8)
+    night_arr[40:60, 40:60] = (230, 210, 150)  # streetlamps
+    night_p = tmp_path / "night_ok.jpg"
+    Image.fromarray(night_arr, mode="RGB").save(night_p, format="JPEG", quality=95)
+    q_night = compute_quality_metrics(night_p)
+    assert q_night is not None and q_night.dark_ratio < 0.10 and q_night.exposure_clip_ratio < 0.10
+
+    # Truly clipped black (Y <= 10) and white (Y >= 245) images report >= 0.99 clip_ratio.
+    black_p = tmp_path / "black_clip.png"
+    Image.new("RGB", (100, 100), (4, 4, 4)).save(black_p, format="PNG")
+    white_p = tmp_path / "white_clip.png"
+    Image.new("RGB", (100, 100), (250, 250, 250)).save(white_p, format="PNG")
+    q_black = compute_quality_metrics(black_p)
+    q_white = compute_quality_metrics(white_p)
+    assert q_black is not None and q_black.dark_ratio == pytest.approx(1.0)
+    assert q_white is not None and q_white.bright_ratio == pytest.approx(1.0)
+
+    # VLM encoding caps >768px without upscaling <=768px images.
+    b64_big = encode_image_for_vlm(sharp_p, max_edge_px=768)
+    b64_small = encode_image_for_vlm(small_p, max_edge_px=768)
+    assert b64_big is not None and b64_small is not None
+    with Image.open(io.BytesIO(base64.b64decode(b64_big))) as enc_big:
+        assert max(enc_big.size) == 768
+    with Image.open(io.BytesIO(base64.b64decode(b64_small))) as enc_small:
+        assert enc_small.size == (400, 300)
+
+
+def test_dec049_raw_preview_quality_threshold_and_vlm_encoding(tmp_path: Path) -> None:
+    low_prev = write_synthetic_dng(
+        tmp_path / "low_thumb.dng", preview_size=(640, 480), preview_color=(80, 90, 100)
+    )
+    buf_hi = io.BytesIO()
+    _draw_textured_scene((1280, 960)).save(buf_hi, format="JPEG", quality=92)
+    hi_prev = write_synthetic_dng(
+        tmp_path / "hi_thumb.dng", preview_size=(1280, 960), preview_bytes=buf_hi.getvalue()
+    )
+    no_prev = write_synthetic_dng(tmp_path / "absent.dng")
+    bad_prev = write_synthetic_dng(
+        tmp_path / "corrupt.dng",
+        preview_size=(1280, 960),
+        preview_bytes=b"\xff\xd8\xffbroken-raw-preview" * 8,
+    )
+
+    with ExifToolBatchAdapter() as et:
+        # Low-res (< 1024px) RAW skips deterministic blur/exposure while STILL encoding for VLM.
+        assert compute_quality_metrics(low_prev, is_raw=True, exiftool=et) is None
+        assert encode_image_for_vlm(low_prev, is_raw=True, exiftool=et) is not None
+
+        # High-res (>= 1024px) RAW evaluates deterministic metrics cleanly.
+        q_hi = compute_quality_metrics(hi_prev, is_raw=True, exiftool=et)
+        assert q_hi is not None and (q_hi.width, q_hi.height) == (1280, 960)
+
+        # Absent preview returns None safely on both paths.
+        assert compute_quality_metrics(no_prev, is_raw=True, exiftool=et) is None
+        assert encode_image_for_vlm(no_prev, is_raw=True, exiftool=et) is None
+
+        # Corrupt preview raises CorruptedImageError on both paths.
+        with pytest.raises(CorruptedImageError):
+            compute_quality_metrics(bad_prev, is_raw=True, exiftool=et)
+        with pytest.raises(CorruptedImageError):
+            encode_image_for_vlm(bad_prev, is_raw=True, exiftool=et)
+
+
+def test_rec601_non_gray_cutoffs_and_exact_3x3_reflect_laplacian_variance(tmp_path: Path) -> None:
+    # Non-gray green-heavy pixels verifying exact Rec.601 Y = rint(0.299R + 0.587G + 0.114B):
+    # RGB(0, 17, 0) -> Y = rint(9.979) = 10 -> dark_ratio == 1.0 (<= 10)
+    # RGB(0, 19, 0) -> Y = rint(11.153) = 11 -> dark_ratio == 0.0 (> 10)
+    # RGB(0, 255, 255) -> Y = 0.587*255 + 0.114*255 = 178.755 -> 179 (bright_ratio == 0.0!)
+    # RGB(255, 255, 160) -> Y = 244.275 -> rint 244 -> bright_ratio == 0.0 (< 245)
+    # RGB(255, 255, 170) -> Y = 245.415 -> rint 245 -> bright_ratio == 1.0 (>= 245)
+    cases = [
+        ((0, 17, 0), 1.0, 0.0),
+        ((0, 19, 0), 0.0, 0.0),
+        ((0, 255, 255), 0.0, 0.0),
+        ((255, 255, 160), 0.0, 0.0),
+        ((255, 255, 170), 0.0, 1.0),
+    ]
+    for idx, (rgb, exp_dark, exp_bright) in enumerate(cases):
+        p = tmp_path / f"rec601_{idx}.png"
+        Image.new("RGB", (16, 16), rgb).save(p, format="PNG")
+        q = compute_quality_metrics(p)
+        assert q is not None
+        assert q.dark_ratio == pytest.approx(exp_dark), rgb
+        assert q.bright_ratio == pytest.approx(exp_bright), rgb
+
+    # Verify exact 3x3 discrete Laplacian interior variance formula on non-square RGB matrix.
+    rng = np.random.default_rng(12345)
+    arr = rng.integers(20, 230, size=(32, 48, 3), dtype=np.uint8)
+    mat_p = tmp_path / "exact_lap.png"
+    Image.fromarray(arr, mode="RGB").save(mat_p, format="PNG")
+    q_mat = compute_quality_metrics(mat_p)
+    assert q_mat is not None
+
+    arr_f = arr.astype(np.float32)
+    gray = 0.299 * arr_f[:, :, 0] + 0.587 * arr_f[:, :, 1] + 0.114 * arr_f[:, :, 2]
+    expected_interior_lap = (
+        gray[:-2, 1:-1] + gray[2:, 1:-1] + gray[1:-1, :-2] + gray[1:-1, 2:] - 4.0 * gray[1:-1, 1:-1]
+    )
+    expected_var = float(np.var(expected_interior_lap, dtype=np.float64))
+    assert q_mat.blur_laplacian_score == pytest.approx(expected_var, rel=1e-6)

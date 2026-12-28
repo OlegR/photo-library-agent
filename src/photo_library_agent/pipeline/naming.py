@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import stat
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -21,11 +22,25 @@ from photo_library_agent.contracts import (
     normalize_nfc_casefold,
 )
 from photo_library_agent.db.store import LibraryDB
+from photo_library_agent.errors import VolumeIOError
+from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.magic_bytes import (
     PHOTO_SELF_CONTAINED_EXTS,
     RAW_EXTS,
     VIDEO_LEGACY_EXTS,
     VIDEO_SELF_CONTAINED_EXTS,
+)
+from photo_library_agent.tools.media_decoder import (
+    MAX_VLM_DEFAULT_EDGE_PX,
+    CorruptedImageError,
+    encode_image_for_vlm,
+    encode_jpeg_bytes_for_vlm,
+)
+from photo_library_agent.tools.video_adapter import VideoAdapter, VideoAdapterError
+from photo_library_agent.tools.vlm_provider import (
+    LocalModelProvider,
+    VlmDayBucket,
+    VLMProviderError,
 )
 
 if TYPE_CHECKING:
@@ -61,6 +76,15 @@ _DAY_BUCKET_BOUNDS: dict[str, tuple[int, int]] = {
     "sunset": (18 * 3600, 19 * 3600 + 59 * 60 + 59),
     "evening": (20 * 3600, 21 * 3600 + 59 * 60 + 59),
     "night": (22 * 3600, 23 * 3600 + 59 * 60 + 59),
+}
+
+_DAY_BUCKET_ORDER: dict[str, int] = {
+    "morning": 0,
+    "midday": 1,
+    "m1_default": 1,
+    "sunset": 2,
+    "evening": 3,
+    "night": 4,
 }
 
 
@@ -153,8 +177,9 @@ def _natural_key(name: str) -> tuple[tuple[int, int | str], ...]:
 
 def _approx_sort_key(
     cand: PipelineCandidate,
-) -> tuple[int, int, int, str, int, tuple[tuple[int, int | str], ...]]:
-    """M1.1 sort chain (domain_rules §4.4): trailing_int -> orig_exif -> mtime -> name."""
+) -> tuple[int, int, int, int, str, int, tuple[tuple[int, int | str], ...]]:
+    """Approx sort chain: VLM daytime bucket -> M1.1 trailing_int -> orig_exif -> mtime -> name."""
+    bucket_rank = _DAY_BUCKET_ORDER.get(cand.approx_bucket or "", 1)
     stem = cand.source_path.stem
     m = _TRAILING_INT_RE.search(stem)
     if m:
@@ -181,6 +206,7 @@ def _approx_sort_key(
         exif_key = ""
 
     return (
+        bucket_rank,
         has_int_rank,
         trailing_val,
         exif_rank,
@@ -188,6 +214,120 @@ def _approx_sort_key(
         cand.mtime_ns,
         _natural_key(cand.source_path.name),
     )
+
+
+def _classify_video_day_bucket(
+    cand: PipelineCandidate,
+    *,
+    video_adapter: VideoAdapter,
+    vlm_provider: LocalModelProvider,
+    warnings: list[PlanWarning],
+) -> ApproxBucket:
+    try:
+        frames = video_adapter.extract_keyframes(cand.current_path, max_frames=3)
+    except VideoAdapterError as exc:
+        warnings.append(
+            PlanWarning(
+                code="vlm_video_approx_fallback",
+                message=f"Video keyframe extraction failed; defaulting to midday: {exc}",
+                path=str(cand.current_path),
+            )
+        )
+        return "midday"
+
+    votes: list[VlmDayBucket] = []
+    for kf in frames:
+        try:
+            b64 = encode_jpeg_bytes_for_vlm(
+                kf.jpeg_bytes,
+                source_label=f"{cand.current_path.name}@{kf.timestamp_sec:.1f}s",
+                max_edge_px=MAX_VLM_DEFAULT_EDGE_PX,
+            )
+            verdict = vlm_provider.classify_day_bucket(b64, filename=cand.source_path.name)
+            votes.append(verdict.bucket)
+        except (CorruptedImageError, VLMProviderError) as exc:
+            warnings.append(
+                PlanWarning(
+                    code="vlm_video_frame_approx_fallback",
+                    message=f"Video keyframe VLM classification error; ignored frame: {exc}",
+                    path=str(cand.current_path),
+                )
+            )
+            continue
+
+    if not votes:
+        return "midday"
+    counts = Counter(votes)
+    winner = min(counts.keys(), key=lambda b: (-counts[b], _DAY_BUCKET_ORDER.get(b, 1)))
+    return winner
+
+
+def _populate_vlm_approx_buckets(
+    archive_candidates: Sequence[PipelineCandidate],
+    *,
+    exiftool: ExifToolBatchAdapter | None,
+    vlm_provider: LocalModelProvider,
+    warnings: list[PlanWarning],
+) -> None:
+    targets = [
+        c
+        for c in archive_candidates
+        if (c.date_precision or "exact") in {"day_approx", "month_approx", "year_approx"}
+        and c.approx_bucket in {None, "m1_default"}
+    ]
+    if not targets:
+        return
+
+    gc.collect()
+    video_adapter: VideoAdapter | None = None
+    for cand in targets:
+        if cand.media_type == "video":
+            if video_adapter is None:
+                video_adapter = VideoAdapter()
+            cand.approx_bucket = _classify_video_day_bucket(
+                cand,
+                video_adapter=video_adapter,
+                vlm_provider=vlm_provider,
+                warnings=warnings,
+            )
+            continue
+
+        try:
+            encoded = encode_image_for_vlm(
+                cand.current_path,
+                is_raw=(cand.format_ext in RAW_EXTS),
+                exiftool=exiftool,
+                max_edge_px=MAX_VLM_DEFAULT_EDGE_PX,
+            )
+        except VolumeIOError:
+            raise
+        except CorruptedImageError as exc:
+            warnings.append(
+                PlanWarning(
+                    code="vlm_approx_corrupt_fallback",
+                    message=f"Image decode error during VLM approx; defaulting to midday: {exc}",
+                    path=str(cand.current_path),
+                )
+            )
+            cand.approx_bucket = "midday"
+            continue
+
+        if encoded is None:
+            cand.approx_bucket = "midday"
+            continue
+
+        try:
+            verdict = vlm_provider.classify_day_bucket(encoded, filename=cand.source_path.name)
+            cand.approx_bucket = verdict.bucket
+        except VLMProviderError as exc:
+            warnings.append(
+                PlanWarning(
+                    code="vlm_approx_bucket_fallback",
+                    message=f"VLM daytime bucket classification fallback to midday: {exc}",
+                    path=str(cand.current_path),
+                )
+            )
+            cand.approx_bucket = "midday"
 
 
 def _day_seconds(dt: datetime) -> int:
@@ -375,8 +515,19 @@ def assign_archive_destinations_stage7b(
     db: LibraryDB,
     allocator: StagingDestinationAllocator,
     warnings: list[PlanWarning],
+    *,
+    exiftool: ExifToolBatchAdapter | None = None,
+    vlm_provider: LocalModelProvider | None = None,
 ) -> list[PlannedAction]:
-    """Execute Stage 7b final naming, approx allocation, and collision resolution."""
+    """Execute Stage 7b final naming, M1.2 VLM approx allocation, and collision resolution."""
+    if vlm_provider is not None:
+        _populate_vlm_approx_buckets(
+            archive_candidates,
+            exiftool=exiftool,
+            vlm_provider=vlm_provider,
+            warnings=warnings,
+        )
+
     archive_root = config.resolved_archive_root
     reserved_archive_keys: set[str] = {
         normalize_nfc_casefold(str(archive_root / row.path)) for row in archive_items
