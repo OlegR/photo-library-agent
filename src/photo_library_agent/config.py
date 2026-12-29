@@ -45,7 +45,7 @@ class WorkspaceNotConfiguredError(PolicyError):
 
 
 DEFAULT_VLM_BASE_URL = "http://127.0.0.1:11434"
-DEFAULT_VLM_MODEL = "qwen3-vl:2b"
+DEFAULT_VLM_MODEL = "gemma3:4b"
 _LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -200,7 +200,7 @@ class RuntimeConfig(BaseModel):
     batch_tz: str | None = None
     vlm_base_url: str = DEFAULT_VLM_BASE_URL
     vlm_model: str = DEFAULT_VLM_MODEL
-    vlm_timeout_sec: float = 30.0
+    vlm_timeout_sec: float = 120.0
     vlm_enabled: bool = True
 
     @field_validator("batch_tz")

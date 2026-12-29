@@ -1,13 +1,13 @@
 # Verification, Benchmark & Offline Evaluation Plan (`EVALS.md`)
 
-**Status:** `v1.0 Baselined (Phase 2 Architecture — Ready for Milestone 1.1)`  
+**Status:** `v1.1 (M1.1 + M1.2 Benchmarks Settled)`  
 **Upstream Contracts:** [prd.md §5 NFR-1..NFR-4](../requirements/prd.md), [use_cases.md](../requirements/use_cases.md), [TECH_SPEC.md](TECH_SPEC.md), [ADR-004](adr/ADR-004-perceptual-hash-and-quality-metrics.md), [ADR-005](adr/ADR-005-local-vlm-provider-8gb-apple-silicon.md), `DEC-028`, `DEC-036`, `DEC-049`
 
 ---
 
 ## 1. Definition of Done (Code DoD) & Public-Repo CI Gates
 
-Because `photo-library-agent` is a **Public** GitHub repository (`OlegR/photo-library-agent`), every Pull Request MUST pass automated quality, safety, and privacy gates before merge.
+Because `photo-library-agent` is a **Public** GitHub repository (`OlegReshetnyak/photo-library-agent`), every Pull Request MUST pass automated quality, safety, and privacy gates before merge.
 
 ### 1.1 Mandatory PR Gate Matrix (`.github/workflows/ci.yml`)
 
@@ -41,7 +41,7 @@ All automated `pytest` tests generate synthetic images, containers, XMP files, a
 | `test_needs_date_actions.py` | `UC-07`, `UC-09`, `DEC-039`, `DEC-052`, `DEC-053` | `assign_date`, `assign_approx`, `clock_shift`, `tz_retag` (wall-clock preserved, offset & UTC recomputed), `confirm_existing` full Direct Move vs Staged Write truth table + `--confirm-pre-1995`; Stage 3 & Stage 4 strict `NeedsDateBatch` scope (`DEC-053`); `month_approx`/`year_approx` `folder_cursors` continuity & `23:59:59` overflow (`DEC-027`); `day_approx` `m1_default` slot skipping (`DEC-022`). |
 | `test_archive_indexer.py` | `UC-10`, `domain_rules §4.4`, `ARCH-014` | Canonical path parsing, `legacy_unparsed`, `xmp_sha256` binding (and strictly `archive_items.xmp_sha256 IS NULL` when a self-contained item's `.xmp` routes to `_review/unsupported/`), corrupt archive item logging without abort, monotonic `folder_cursors.max_counter_seq` even on external deletion & `NULL` EXIF `2009-07 (0020).avi`, incremental rescan skipping unchanged `(size, mtime_ns)`. |
 | `test_guardrails_policy.py` | `UC-12`, `DEC-005`, `DEC-037` | Equal/nested `<ARCHIVE_ROOT>` & `<STAGING_ROOT>` rejected; `<DATA_ROOT>` inside `<ARCHIVE_ROOT>` rejected; `PlanToken` 24h TTL, `index_version` drift, `source_scope` `(size, mtime_ns)` drift (ignoring `.DS_Store`), `NeedsDateBatch` unaffected by unrelated `_inbox/` changes. |
-| `test_cli_and_subprocess_safety.py` | `TECH_SPEC §3.3, §5.2`, `DEC-014` | `Typer CliRunner` tests (M1.1 commands): `ingest` & `needs-date resolve` always print `DryRunPlan` before `--yes`/prompt, `photo-agent apply <plan_token>` two-step execution, `--json` schema parity, exact exit codes (`0/2/3/4/5`), `ExifTool` arg-injection safety on filenames starting with `-` / `@` or containing `\n`/`\r`. |
+| `test_m12_cr001_cr002_ux.py`, `test_exiftool_adapter.py`, `test_run_evals.py` | `TECH_SPEC §3.3, §5.2`, `DEC-014` | `Typer CliRunner` tests (`ingest`, `needs-date resolve`, `apply`, `--json`, exact exit codes `0/2/3/4/5`), `ExifTool` `-stay_open` arg-injection & batch RAW fallback safety, and offline Track A–E eval harness verification. |
 
 ### 2.2 Crash-Recovery & Fault-Injection Suite (`UC-11`)
 
@@ -112,3 +112,25 @@ Before locking M1.2 defaults:
 1. Run parameter sweep on Track B (`blur_laplacian_threshold` across `[30..250]`, `exposure_clip_ratio` across `[0.70..0.95]`) and Track C/D (`variant_similarity_threshold` across `[0.80..0.96]`, `burst_similarity_threshold` across `[0.82..0.97]`).
 2. Select default operating points maximizing Recall while strictly clearing mandatory Precision floors (`>= 90%` / `>= 95%`), and confirm `[min, max]` clamp bounds in `Guardrails` (`TECH_SPEC.md §8.1`) still protect against false positives at both extremes (`PolicyError` boundaries).
 3. Benchmark the pulled 2B–4B quantized Ollama VLM candidates — `qwen3-vl:2b` (`1.9 GB`, Apache 2.0, `vision + tools`), `qwen2.5vl:3b` (`3.2 GB`, Apache 2.0, `vision`, structured-JSON ReAct fallback), and `gemma3:4b` (`3.4 GB`, Gemma Terms of Use, `vision`, structured-JSON ReAct fallback) — on Tracks A, B, D, E using `max_edge = 768px` resize (`ADR-005`, `think=False` for thinking VLMs) and record winning model ID in `TECH_SPEC.md` before M1.2 release.
+
+### 4.4 Observed M1.2 Benchmarks & Settled Default (`2026-12-29`, Apple Silicon M1, 8 GB RAM)
+
+#### A. `NFR-1` 100k `index --backfill-phash` (`sandbox/nfr1_100k/`, Ollama Unloaded)
+- **Cold `phash_dct64_v1` Backfill (`100,000` files: `85,002` `.jpg`, `4,999` `.dng`, `9,999` `.mp4` -> `84,992` `.jpg` pHashes populated, `10` corrupt logged):** `47.70s` engine (`48.54s` wall via `/usr/bin/time -l`), peak RSS **`839.0 MB`** (`879,738,880` bytes, target `<= 15 min` / `<= 1.5 GB`).
+- **Second Unchanged Incremental Scan (`index --backfill-phash`):** `27.27s` engine (`28.49s` via direct `.venv/bin/photo-agent`, `844.9 MB` max RSS / `826.7 MB` footprint, target `<= 30s`).
+- **Key Engineering Fixes Verified:** Added `-q` to persistent `exiftool -stay_open` batch reads/RAW preview extraction (`72x` speedup on 50 DNGs: `14.86s -> 0.205s`), shared a single `open_decode_pool()` across chunks, and removed `max_tasks_per_child=200` after isolating a Python `3.14.4` macOS `spawn` worker-recycle deadlock.
+
+#### B. Head-to-Head Compact Comparison (`sandbox/eval_compact/`, Pairwise `<= 2` Burst Tournament, Ollama `0.40.16`)
+| Model | Track A P / R | Track B P / R | Track C P / R | Track D Keeper | Track E Adj / Exact | Med Latency | VLM Err Rate | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`gemma3:4b`** | `83.3% / 100.0%` | `100.0% / 83.3%` | `100.0% / 100.0%` | **`100.0%`** | **`100.0% / 80.0%`** | **`14.5s`** | **`0.0%`** | **Selected Default (`430.0s`)** |
+| `qwen2.5vl:3b` | `100.0% / 100.0%` | `100.0% / 83.3%` | `100.0% / 100.0%` | `0.0%` (blur inversion) | `60.0% / 60.0%` | `22.8s` | `0.0%` | Eliminated (`Track D/E` + slow `1101` tokens/img) |
+| `qwen3-vl:2b` | `100.0% / 100.0%` | `100.0% / 83.3%` | `100.0% / 100.0%` | `100.0%` *(det fallback)* | `100.0% / 80.0%` | `18.1s` | `12.5% A / 100.0% D` | Eliminated (`qwen3-vl-thinking` ignores `think=False`, empties JSON & times out) |
+
+#### C. Full 316-Item Certification Run (`sandbox/eval_dataset/`, `gemma3:4b`)
+- **Track A (`84` items, clutter + `photo_of_screen` + room-TV hard negatives):** **`97.1% Precision / 100.0% Recall`** (`F1=0.986`, `tp=34, fp=1, tn=49, fn=0`, `0.0%` TV FP, `0.0%` err rate) — **PASS (`>= 95% / >= 85%`)**
+- **Track B (`86` items, blur/exposure/bad_framing/night + `DEC-049` SubIFD DNGs):** **`100.0% Precision / 84.9% Recall`** (`F1=0.918`, `tp=28, fp=0, tn=53, fn=5`, `0.0%` night FP, `0.0%` err rate) — **PASS (`>= 90% / >= 80%`)**
+- **Track C (`80` pairs, variants + same-event hard negatives):** **`100.0% Precision / 100.0% Recall`** (`F1=1.000`, `40/40` TP, `0` FP) — **PASS (`>= 95% / >= 85%`)**
+- **Track D (`16` burst groups, pairwise `<= 2` tournament):** **`87.5% Keeper Accuracy`** (`0.0%` err rate) — **PASS (`>= 85%`)**
+- **Track E (`50` items across `morning..night` incl. `5` `.mp4` `FFmpeg` keyframes):** **`92.0% Adjacent / 82.0% Exact Accuracy`** (`100.0%` keyframe success rate, `0.0%` err rate) — **PASS (`>= 80%`)**
+- **Memory, Latency & Threshold Calibration:** Peak Python RSS **`105.23 MB`** (`16.75s` median latency per `ADR-005`, `0.0%` VLM error rate across all `207` live `gemma3:4b` calls; offline eval uses `768px` Track A/B/D/E resize and `1`-frame `.mp4` keyframe baseline whereas production uses `1024px` clutter resize in `stage3_clutter.py` and up to `3` keyframes in `naming.py`). Parameter sweeps confirmed Guardrails defaults cleanly inside safe optima (`blur_laplacian_threshold=100.0` avoids sharp `110.7` negatives; `exposure_clip_ratio=0.85`; `variant_similarity_threshold=0.90`; `burst_similarity_threshold=0.92`).

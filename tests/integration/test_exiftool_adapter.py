@@ -15,7 +15,7 @@ from photo_library_agent.tools.exiftool_adapter import (
     ExifToolUnsupportedTagError,
     classify_exiftool_error,
 )
-from tests.fixtures.synthetic import write_synthetic_jpeg, write_synthetic_xmp
+from tests.fixtures.synthetic import write_synthetic_dng, write_synthetic_jpeg, write_synthetic_xmp
 
 pytestmark = pytest.mark.integration
 
@@ -145,3 +145,112 @@ def test_error_classifier_categories() -> None:
         classify_exiftool_error("Error: File format error - test.jpg", 1),
         ExifToolCorruptedFileError,
     )
+
+
+def test_extract_raw_previews_batch_persistent_and_mixed_corrupt(tmp_path: Path) -> None:
+    """Verify -stay_open -q batch preview extraction & mixed-chunk single-file fallback."""
+    valid_a = write_synthetic_dng(
+        tmp_path / "valid_a.dng", preview_size=(120, 90), preview_color=(40, 120, 180)
+    )
+    newline_b = write_synthetic_dng(
+        tmp_path / "line\nbreak_b.dng", preview_size=(120, 90), preview_color=(180, 60, 40)
+    )
+    no_prev = write_synthetic_dng(tmp_path / "no_prev.dng")
+    corrupt_c = tmp_path / "corrupt_c.dng"
+    # Malformed TIFF IFD0 entry count (0xFFFF) triggers ExifTool 'Bad IFD0 directory' error
+    corrupt_c.write_bytes(b"II*\x00\x08\x00\x00\x00\xff\xff" + b"\x00" * 16)
+
+    with ExifToolBatchAdapter(chunk_size=16) as et:
+        et.start()
+        pid_before = et.pid
+        assert pid_before is not None
+
+        # First batch of clean DNGs uses persistent -stay_open with zero fallback spawns
+        previews, errs = et.extract_raw_previews_batch([valid_a, newline_b, no_prev], batch_size=2)
+        assert et.pid == pid_before
+        assert errs == {}
+        p_valid = previews[valid_a]
+        p_nl = previews[newline_b]
+        assert p_valid is not None and p_valid.startswith(b"\xff\xd8")
+        assert p_nl is not None and p_nl.startswith(b"\xff\xd8")
+        assert previews[no_prev] is None
+
+        # Mixed chunk with corrupt first triggers fallback while preserving healthy DNG bytes
+        previews2, errs2 = et.extract_raw_previews_batch(
+            [corrupt_c, valid_a, no_prev], batch_size=4
+        )
+        p_valid2 = previews2[valid_a]
+        assert p_valid2 is not None and p_valid2.startswith(b"\xff\xd8")
+        assert previews2[no_prev] is None
+        assert corrupt_c in errs2 and isinstance(errs2[corrupt_c], ExifToolCorruptedFileError)
+
+
+def test_extract_raw_previews_batch_timeout_restart_volume_io_and_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify timeout restart, JpgFromRaw fallback, empty/bad base64, symlink & SystemIO abort."""
+    import base64
+
+    valid_a = write_synthetic_dng(
+        tmp_path / "a.dng", preview_size=(120, 90), preview_color=(20, 100, 180)
+    )
+    jpg_from_raw_only = tmp_path / "jfr.dng"
+    jpg_from_raw_only.write_bytes(b"stub")
+    symlink_raw = tmp_path / "sym.dng"
+    symlink_raw.symlink_to(valid_a)
+
+    # 1. Timeout on batch chunk triggers _restart() and _fallback_single_raw_previews cleanly
+    with ExifToolBatchAdapter(chunk_size=4, chunk_timeout_sec=2.0) as et:
+        et.start()
+        pid0 = et.pid
+        assert pid0 is not None
+        orig_exec = et._execute_stay_open
+        calls = {"n": 0}
+
+        def _timeout_once(args: list[str], timeout: float) -> tuple[str, str]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("simulated batch raw hang")
+            return orig_exec(args, timeout)
+
+        monkeypatch.setattr(et, "_execute_stay_open", _timeout_once)
+        previews, errs = et.extract_raw_previews_batch([valid_a], batch_size=4)
+        assert errs == {}
+        assert previews[valid_a] is not None and previews[valid_a].startswith(b"\xff\xd8")
+        assert et.pid is not None and et.pid != pid0
+        monkeypatch.undo()
+
+        # 2. Symlink is rejected per-file without aborting batch; JpgFromRaw fallback & empty base64
+        jfr_b64 = "base64:" + base64.b64encode(b"\xff\xd8\xff\xe0VALID_JFR").decode("ascii")
+        empty_b64_rec = tmp_path / "empty_b64.dng"
+        bad_b64_rec = tmp_path / "bad_b64.dng"
+        empty_b64_rec.write_bytes(b"stub")
+        bad_b64_rec.write_bytes(b"stub")
+
+        payload = [
+            {"SourceFile": str(jpg_from_raw_only), "PreviewImage": "", "JpgFromRaw": jfr_b64},
+            {"SourceFile": str(empty_b64_rec), "PreviewImage": "base64:"},
+            {"SourceFile": str(bad_b64_rec), "PreviewImage": "base64:!!!NOT_BASE64!!!"},
+        ]
+        import json
+
+        monkeypatch.setattr(
+            et, "_execute_stay_open", lambda _a, timeout=30.0: (json.dumps(payload), "")
+        )
+        p_map, e_map = et.extract_raw_previews_batch(
+            [symlink_raw, jpg_from_raw_only, empty_b64_rec, bad_b64_rec], batch_size=8
+        )
+        assert symlink_raw in e_map and isinstance(e_map[symlink_raw], ExifToolCorruptedFileError)
+        assert p_map[jpg_from_raw_only] == b"\xff\xd8\xff\xe0VALID_JFR"
+        assert p_map[empty_b64_rec] is None
+        assert bad_b64_rec in e_map and isinstance(e_map[bad_b64_rec], ExifToolCorruptedFileError)
+        monkeypatch.undo()
+
+        # 3. ExifToolSystemIOError in batch stderr propagates loudly
+        monkeypatch.setattr(
+            et,
+            "_execute_stay_open",
+            lambda _a, timeout=30.0: ("", "Error: Input/output error reading file"),
+        )
+        with pytest.raises(ExifToolSystemIOError, match="Input/output error"):
+            et.extract_raw_previews_batch([valid_a], batch_size=4)

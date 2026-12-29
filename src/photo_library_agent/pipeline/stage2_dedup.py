@@ -18,7 +18,6 @@ from photo_library_agent.contracts import (
     normalize_nfc_casefold,
 )
 from photo_library_agent.db.store import LibraryDB, utc_now_iso
-from photo_library_agent.errors import VolumeIOError
 from photo_library_agent.pipeline.naming import is_safe_regular_file
 from photo_library_agent.pipeline.stage1_hygiene import (
     PipelineCandidate,
@@ -31,12 +30,11 @@ from photo_library_agent.pipeline.stage5_dates import TIER1_ANOMALIES, extract_c
 from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.magic_bytes import PHOTO_EXTS, RAW_EXTS
 from photo_library_agent.tools.media_decoder import (
-    CorruptedImageError,
     DecodedImageInfo,
     DecodedPhashInfo,
     decode_phash_batch,
     decode_pixel_hashes_batch,
-    extract_raw_preview_and_phash,
+    extract_raw_previews_and_phashes_batch,
     is_pixel_hash_supported,
     uint64_to_int64,
 )
@@ -104,6 +102,20 @@ def compute_pixel_hashes_and_exif_scores(
         if need_hash_paths
         else {}
     )
+    need_raw_phash_paths = (
+        [
+            cand.current_path
+            for cand in candidates
+            if cand.format_ext in RAW_EXTS and cand.perceptual_hash is None
+        ]
+        if include_phash
+        else []
+    )
+    raw_phash_map = (
+        extract_raw_previews_and_phashes_batch(need_raw_phash_paths, exiftool=exiftool)
+        if need_raw_phash_paths
+        else {}
+    )
 
     survivors: list[PipelineCandidate] = []
     total = len(candidates)
@@ -138,14 +150,11 @@ def compute_pixel_hashes_and_exif_scores(
             if include_phash and decoded_res.perceptual_hash_u64 is not None:
                 cand.perceptual_hash = uint64_to_int64(decoded_res.perceptual_hash_u64)
         elif include_phash and cand.format_ext in RAW_EXTS and cand.perceptual_hash is None:
-            try:
-                raw_info = extract_raw_preview_and_phash(cand.current_path, exiftool=exiftool)
-            except VolumeIOError:
-                raise
-            except CorruptedImageError as exc:
+            raw_info = raw_phash_map[cand.current_path]
+            if isinstance(raw_info, Exception):
                 review_actions.append(
                     allocator.allocate_quarantine_for_candidate(
-                        cand, "corrupted", f"raw_preview_corrupted: {exc}"
+                        cand, "corrupted", f"raw_preview_corrupted: {raw_info}"
                     )
                 )
                 continue
@@ -228,15 +237,16 @@ def populate_missing_needs_date_phashes(
             else:
                 _isolate_corrupt_nd(row, f"needs_date_backfill_corrupt: {res}")
 
+    raw_map = (
+        extract_raw_previews_and_phashes_batch([p for _r, p in raw_rows], exiftool=exiftool)
+        if raw_rows
+        else {}
+    )
     for row, p in raw_rows:
-        try:
-            raw_info = extract_raw_preview_and_phash(p, exiftool=exiftool)
-        except VolumeIOError:
-            raise
-        except CorruptedImageError as exc:
-            _isolate_corrupt_nd(row, f"needs_date_backfill_raw_corrupt: {exc}")
-            raw_info = None
-        if raw_info is not None:
+        raw_info = raw_map[p]
+        if isinstance(raw_info, Exception):
+            _isolate_corrupt_nd(row, f"needs_date_backfill_raw_corrupt: {raw_info}")
+        elif raw_info is not None:
             computed_by_id[row.item_id] = uint64_to_int64(raw_info.perceptual_hash_u64)
 
     if computed_by_id:

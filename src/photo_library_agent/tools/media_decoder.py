@@ -14,7 +14,7 @@ import warnings
 import zlib
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -335,8 +335,20 @@ def _decode_bytes_to_upright_rgb(data: bytes, source_label: str | Path = "<bytes
         raise CorruptedImageError(f"Corrupted image payload {source_label}: {exc}") from exc
 
 
+def _validate_regular_raw_lstat(raw_path: Path) -> None:
+    try:
+        lst = raw_path.lstat()
+    except OSError as exc:
+        if exc.errno in _VOLUME_ERRNOS:
+            raise VolumeIOError(f"Volume I/O error stating RAW file {raw_path}: {exc}") from exc
+        raise CorruptedImageError(f"Unreadable RAW file {raw_path}: {exc}") from exc
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        raise CorruptedImageError(f"Refusing non-regular or symlink RAW path: {raw_path}")
+
+
 def _extract_rawpy_thumb_rgb(raw_path: Path, *, max_px: int) -> tuple[Image.Image | None, bool]:
     """Extract LibRaw embedded thumbnail as upright RGB Image without Bayer demosaic."""
+    _validate_regular_raw_lstat(raw_path)
     try:
         with rawpy.imread(str(raw_path)) as raw:
             thumb = raw.extract_thumb()
@@ -344,7 +356,11 @@ def _extract_rawpy_thumb_rgb(raw_path: Path, *, max_px: int) -> tuple[Image.Imag
         return None, False
     except rawpy.LibRawFileUnsupportedError:
         return None, True
-    except (rawpy.LibRawDataError, rawpy.LibRawIOError, rawpy.LibRawError, OSError) as exc:
+    except OSError as exc:
+        if exc.errno in _VOLUME_ERRNOS:
+            raise VolumeIOError(f"Volume I/O reading RAW container {raw_path}: {exc}") from exc
+        raise CorruptedImageError(f"Unreadable RAW container {raw_path}: {exc}") from exc
+    except (rawpy.LibRawDataError, rawpy.LibRawIOError, rawpy.LibRawError) as exc:
         raise CorruptedImageError(f"Corrupted RAW container {raw_path}: {exc}") from exc
 
     if thumb.format == rawpy.ThumbFormat.JPEG:
@@ -363,14 +379,7 @@ def extract_raw_preview_rgb_image(
     raw_path: Path, *, exiftool: ExifToolBatchAdapter | None = None
 ) -> Image.Image | None:
     """Extract upright RGB preview Image for RAW without demosaic (None if preview absent)."""
-    try:
-        lst = raw_path.lstat()
-    except OSError as exc:
-        if exc.errno in _VOLUME_ERRNOS:
-            raise VolumeIOError(f"Volume I/O error stating RAW file {raw_path}: {exc}") from exc
-        raise CorruptedImageError(f"Unreadable RAW file {raw_path}: {exc}") from exc
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise CorruptedImageError(f"Refusing non-regular or symlink RAW path: {raw_path}")
+    _validate_regular_raw_lstat(raw_path)
 
     max_px = Image.MAX_IMAGE_PIXELS or MAX_IMAGE_PIXELS_CAP
     owns_adapter = exiftool is None
@@ -413,6 +422,59 @@ def extract_raw_preview_and_phash(
     finally:
         with suppress(Exception):
             rgb_img.close()
+
+
+def extract_raw_previews_and_phashes_batch(
+    raw_paths: Sequence[Path], *, exiftool: ExifToolBatchAdapter | None = None
+) -> dict[Path, DecodedPhashInfo | Exception | None]:
+    """Batch-extract RAW previews via persistent -stay_open ExifTool + rawpy fallback."""
+    unique_paths = list(dict.fromkeys(raw_paths))
+    results: dict[Path, DecodedPhashInfo | Exception | None] = {}
+    if not unique_paths:
+        return results
+
+    max_px = Image.MAX_IMAGE_PIXELS or MAX_IMAGE_PIXELS_CAP
+    owns_adapter = exiftool is None
+    adapter = exiftool if exiftool is not None else ExifToolBatchAdapter()
+    try:
+        previews_map, errors_map = adapter.extract_raw_previews_batch(unique_paths)
+        for p in unique_paths:
+            if p in errors_map:
+                err = errors_map[p]
+                if isinstance(err, ExifToolSystemIOError):
+                    raise err
+                results[p] = CorruptedImageError(str(err))
+                continue
+
+            preview_bytes = previews_map.get(p)
+            try:
+                _validate_regular_raw_lstat(p)
+                rgb_img: Image.Image | None
+                if preview_bytes is not None:
+                    rgb_img = _decode_bytes_to_upright_rgb(preview_bytes, p)
+                else:
+                    rgb_img, _unsupported = _extract_rawpy_thumb_rgb(p, max_px=max_px)
+                if rgb_img is None:
+                    results[p] = None
+                    continue
+                try:
+                    w, h = rgb_img.size
+                    results[p] = DecodedPhashInfo(
+                        perceptual_hash_u64=_compute_phash_from_rgb_image(rgb_img),
+                        width=w,
+                        height=h,
+                    )
+                finally:
+                    with suppress(Exception):
+                        rgb_img.close()
+            except VolumeIOError:
+                raise
+            except CorruptedImageError as exc:
+                results[p] = exc
+    finally:
+        if owns_adapter:
+            adapter.close()
+    return results
 
 
 def _downscale_rgb_only(rgb_img: Image.Image, max_edge_px: int) -> tuple[Image.Image, bool]:
@@ -623,9 +685,42 @@ def _decode_phash_worker(path: Path) -> DecodedPhashInfo:
     return compute_phash_dct64_v1(path)
 
 
+@contextmanager
+def open_decode_pool() -> Iterator[ProcessPoolExecutor]:
+    """Open a single bounded ProcessPoolExecutor (<=4 spawn workers)."""
+    workers = min(4, os.cpu_count() or 1)
+    mp_ctx = multiprocessing.get_context("spawn")
+    pool = ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=mp_ctx,
+    )
+    try:
+        yield pool
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _submit_pool_batch[T](
+    pool: ProcessPoolExecutor,
+    paths: Sequence[Path],
+    worker_fn: Callable[[Path], T],
+    results: dict[Path, T | Exception],
+) -> None:
+    future_map = {pool.submit(worker_fn, p): p for p in paths}
+    for fut, p in future_map.items():
+        try:
+            results[p] = fut.result()
+        except VolumeIOError:
+            raise
+        except CorruptedImageError as exc:
+            results[p] = exc
+
+
 def _run_bounded_batch[T](
     paths: Sequence[Path],
     worker_fn: Callable[[Path], T],
+    *,
+    pool: ProcessPoolExecutor | None = None,
 ) -> dict[Path, T | Exception]:
     unique_paths = list(dict.fromkeys(paths))
     results: dict[Path, T | Exception] = {}
@@ -642,32 +737,30 @@ def _run_bounded_batch[T](
                 results[p] = exc
         return results
 
-    workers = min(4, os.cpu_count() or 1)
-    mp_ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(
-        max_workers=workers,
-        mp_context=mp_ctx,
-        max_tasks_per_child=200,
-    ) as pool:
-        future_map = {pool.submit(worker_fn, p): p for p in unique_paths}
-        for fut, p in future_map.items():
-            try:
-                results[p] = fut.result()
-            except VolumeIOError:
-                raise
-            except CorruptedImageError as exc:
-                results[p] = exc
+    if pool is not None:
+        _submit_pool_batch(pool, unique_paths, worker_fn, results)
+        return results
+
+    with open_decode_pool() as local_pool:
+        _submit_pool_batch(local_pool, unique_paths, worker_fn, results)
     return results
 
 
 def decode_pixel_hashes_batch(
-    paths: Sequence[Path], *, include_phash: bool = False
+    paths: Sequence[Path],
+    *,
+    include_phash: bool = False,
+    pool: ProcessPoolExecutor | None = None,
 ) -> dict[Path, DecodedImageInfo | Exception]:
     """Decode upright RGB pixel_hash_v1 (+ optional phash_dct64_v1) via bounded ProcessPool."""
     worker = _decode_pixel_and_phash_worker if include_phash else _decode_pixel_only_worker
-    return _run_bounded_batch(paths, worker)
+    return _run_bounded_batch(paths, worker, pool=pool)
 
 
-def decode_phash_batch(paths: Sequence[Path]) -> dict[Path, DecodedPhashInfo | Exception]:
+def decode_phash_batch(
+    paths: Sequence[Path],
+    *,
+    pool: ProcessPoolExecutor | None = None,
+) -> dict[Path, DecodedPhashInfo | Exception]:
     """Compute pinned phash_dct64_v1 across self-contained photos via bounded ProcessPool."""
-    return _run_bounded_batch(paths, _decode_phash_worker)
+    return _run_bounded_batch(paths, _decode_phash_worker, pool=pool)

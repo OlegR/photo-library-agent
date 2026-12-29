@@ -44,3 +44,10 @@ def test_nfr1_scaled_2k_initial_and_incremental_index_under_10s(tmp_path: Path) 
         rss_raw = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         rss_bytes = rss_raw if sys.platform == "darwin" else rss_raw * 1024
         assert rss_bytes < int(1.5 * 1024 * 1024 * 1024)
+
+        # M1.2 pHash backfill over 2,000 items exercises shared open_decode_pool() (>8 files)
+        stats_bf = core.index_archive(backfill_phash=True)
+        assert stats_bf.total_files == 2000
+        stats_bf_inc = core.index_archive(backfill_phash=True)
+        assert stats_bf_inc.skipped_unchanged == 2000
+        assert stats_bf_inc.new_indexed == 0
