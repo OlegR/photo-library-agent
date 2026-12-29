@@ -44,25 +44,27 @@ _CLUTTER_PROMPT = (
     "Classify this image into EXACTLY ONE category:\n"
     '- "screenshot": digital screen capture or OS UI image.\n'
     '- "photo_of_screen": photograph where a computer monitor, TV screen, phone/tablet screen, '
-    "or kiosk display is the PRIMARY subject filling/dominating the frame (e.g., camera shot of "
-    "someone's screen, angled bezel, moire). IMPORTANT: if this is a normal portrait, pet, room, "
-    'or travel photo with only a TV or laptop in the background, classify as "normal_photo".\n'
+    "or kiosk display is the PRIMARY subject filling most of the image (roughly half or more of "
+    "the frame area, showing screen text/UI up close). IMPORTANT: if people, furniture, wall, or "
+    "a room fill most of the frame and a TV/monitor/laptop is only a small background object, "
+    'classify as "normal_photo".\n'
     '- "receipt": printed or digital store receipt, invoice, utility bill, payment slip, or slip.\n'
     '- "document": scan or close-up photo of paper pages, printed forms, certificates, IDs, or '
     "whiteboard notes as the main subject.\n"
     '- "meme": internet meme, reaction graphic, or image macro with comedic caption overlays.\n'
     '- "normal_photo": any regular personal photo, scenery, portrait, event, or unclear case.\n'
     "Be conservative: only pick clutter categories when clearly convinced; otherwise return "
-    '"normal_photo". Reply strictly as JSON.'
+    '"normal_photo". Reply strictly as JSON with reason under 8 words.'
 )
 
 _FRAMING_PROMPT = (
     "Decide whether this image is an accidental/unusable framing failure (`bad_framing: true`).\n"
-    "Set `bad_framing: true` ONLY for unmistakable failures: pocket/black accidental trigger, "
-    "random floor/ceiling blur, finger covering the lens, or severely miscut accidental frame.\n"
-    "Normal portraits, night/low-light photos, close-ups, silhouettes, tilted artistic angles, "
-    "or regular snapshots MUST return `bad_framing: false`.\n"
-    "Reply strictly as JSON."
+    "Set `bad_framing: true` ONLY for unmistakable accidental shots: pocket/black trigger, "
+    "empty floor/tiles/pavement with partial shoe/foot, blank ceiling/wall blur, finger covering "
+    "the lens, or severely miscut accidental frame.\n"
+    "Normal portraits, night/low-light photos, landscapes, close-ups, silhouettes, tilted "
+    "artistic angles, or regular snapshots MUST return `bad_framing: false`.\n"
+    "Reply strictly as JSON with reason under 8 words."
 )
 
 _DAY_BUCKET_PROMPT = (
@@ -73,7 +75,7 @@ _DAY_BUCKET_PROMPT = (
     "Reply strictly as JSON."
 )
 
-_BURST_PICK_TOURNAMENT_SIZE = 4
+_BURST_PICK_TOURNAMENT_SIZE = 2
 
 
 class VLMProviderError(ExternalToolError):
@@ -223,7 +225,7 @@ class OllamaModelAdapter:
         *,
         base_url: str = DEFAULT_VLM_BASE_URL,
         model: str = DEFAULT_VLM_MODEL,
-        timeout_sec: float = 30.0,
+        timeout_sec: float = 120.0,
     ) -> None:
         self.base_url = validate_loopback_http_url(base_url)
         cleaned_model = model.strip()
@@ -351,16 +353,25 @@ class OllamaModelAdapter:
             clip_str = (
                 f"{f.exposure_clip_ratio:.3f}" if f.exposure_clip_ratio is not None else "n/a"
             )
-            lines.append(f"Candidate {slot_idx}: blur_score={blur_str}, clip_ratio={clip_str}")
+            lines.append(
+                f"Image {slot_idx + 1} (selected_index={slot_idx}): "
+                f"blur_score={blur_str}, clip_ratio={clip_str}"
+            )
         sys_prompt = (
-            "Choose the SINGLE sharpest, best-exposed, cleanest-eyed keeper from the attached "
-            f"burst candidates (indices 0..{len(chunk) - 1}).\n"
+            "Compare the attached burst images in exact order (Image 1 = selected_index 0, "
+            f"..., Image {len(chunk)} = selected_index {len(chunk) - 1}).\n"
+            "Rules: higher blur_score means a sharper image; lower clip_ratio (<0.30) means "
+            "better exposure without blown highlights or crushed shadows.\n"
             + "\n".join(lines)
-            + '\nReturn JSON with integer "selected_index" and brief "reason".'
+            + f"\nChoose the SINGLE sharpest, best-exposed keeper (0..{len(chunk) - 1}). "
+            'Return JSON with integer "selected_index" and short "reason" under 8 words.'
         )
         verdict = self._post_vision_structured(
             system_prompt=sys_prompt,
-            user_prompt="Select the single best burst keeper JSON.",
+            user_prompt=(
+                f"Compare these {len(chunk)} frames and return JSON selected_index "
+                f"(0..{len(chunk) - 1})."
+            ),
             images_b64=[f.image_jpeg_b64 for f in chunk],
             schema_cls=BurstKeeperChoice,
         )
@@ -378,7 +389,7 @@ class OllamaModelAdapter:
             return BurstKeeperChoice(selected_index=frames[0].index, reason="single_frame")
 
         remaining = list(frames)
-        # Bound multi-image context to <= 4 frames per turn on 8 GB RAM (ADR-005 tournament).
+        # Bound multi-image context to pairwise <= 2 frames per turn on 8 GB RAM (ADR-005).
         while len(remaining) > _BURST_PICK_TOURNAMENT_SIZE:
             next_round: list[BurstFrameInput] = []
             for start in range(0, len(remaining), _BURST_PICK_TOURNAMENT_SIZE):
@@ -427,7 +438,9 @@ class OllamaModelAdapter:
         parsed_calls: list[ToolCallRequest] = []
         for idx, item in enumerate(raw_calls):
             if not isinstance(item, dict):
-                continue
+                raise VLMProviderError(
+                    f"Model tool_calls[{idx}] must be an object, got {type(item).__name__}."
+                )
             # Handle both native {"function": {"name", "arguments"}} and flat dicts.
             fn_obj = item.get("function")
             if isinstance(fn_obj, dict):

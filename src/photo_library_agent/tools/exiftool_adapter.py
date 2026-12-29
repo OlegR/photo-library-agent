@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import itertools
 import json
@@ -330,7 +331,9 @@ class ExifToolBatchAdapter:
         stream_paths: list[tuple[Path, str]] = []
         for p in paths:
             try:
-                abs_p = _canonicalize_for_execve(p)
+                abs_p = self._validate_regular_raw_lstat(p)
+            except ExifToolSystemIOError:
+                raise
             except Exception as exc:
                 errors[p] = exc
                 continue
@@ -356,7 +359,7 @@ class ExifToolBatchAdapter:
         results: dict[Path, dict[str, Any]],
         errors: dict[Path, Exception],
     ) -> None:
-        cmd_args = ["-G1", "-a", "-s", "-n", "-json", *(abs_p for _, abs_p in chunk)]
+        cmd_args = ["-q", "-G1", "-a", "-s", "-n", "-json", *(abs_p for _, abs_p in chunk)]
         chunk_failed = False
         stdout_text = ""
         stderr_text = ""
@@ -497,8 +500,8 @@ class ExifToolBatchAdapter:
                 with contextlib.suppress(OSError):
                     candidate.unlink()
 
-    def extract_raw_preview(self, raw_path: Path) -> bytes | None:
-        """Extract embedded PreviewImage or JpgFromRaw bytes without Bayer demosaic."""
+    @staticmethod
+    def _validate_regular_raw_lstat(raw_path: Path) -> str:
         import stat as _stat
 
         try:
@@ -513,7 +516,11 @@ class ExifToolBatchAdapter:
             raise ExifToolCorruptedFileError(
                 f"Refusing non-regular or symlink RAW path: {raw_path}"
             )
-        abs_path = _canonicalize_for_execve(raw_path)
+        return _canonicalize_for_execve(raw_path)
+
+    def extract_raw_preview(self, raw_path: Path) -> bytes | None:
+        """Extract embedded PreviewImage or JpgFromRaw bytes without Bayer demosaic."""
+        abs_path = self._validate_regular_raw_lstat(raw_path)
         for tag in ("-PreviewImage", "-JpgFromRaw"):
             try:
                 proc = run_bounded_subprocess(
@@ -543,3 +550,118 @@ class ExifToolBatchAdapter:
             if proc.stdout:
                 return proc.stdout
         return None
+
+    def extract_raw_previews_batch(
+        self,
+        paths: Sequence[Path],
+        *,
+        batch_size: int = 16,
+    ) -> tuple[dict[Path, bytes | None], dict[Path, Exception]]:
+        """Extract PreviewImage/JpgFromRaw bytes across RAWs using persistent -stay_open."""
+        results: dict[Path, bytes | None] = {}
+        errors: dict[Path, Exception] = {}
+        stream_paths: list[tuple[Path, str]] = []
+
+        for p in paths:
+            try:
+                abs_p = self._validate_regular_raw_lstat(p)
+            except ExifToolSystemIOError:
+                raise
+            except Exception as exc:
+                errors[p] = exc
+                continue
+            if _has_line_control_chars(abs_p):
+                try:
+                    results[p] = self.extract_raw_preview(p)
+                except ExifToolSystemIOError:
+                    raise
+                except Exception as exc:
+                    errors[p] = exc
+            else:
+                stream_paths.append((p, abs_p))
+
+        step = max(1, min(batch_size, self.chunk_size))
+        for offset in range(0, len(stream_paths), step):
+            chunk = stream_paths[offset : offset + step]
+            cmd_args = ["-q", "-json", "-b", "-PreviewImage", "-JpgFromRaw", *(a for _, a in chunk)]
+            chunk_failed = False
+            stdout_text = ""
+            stderr_text = ""
+            with self._lock:
+                try:
+                    stdout_text, stderr_text = self._execute_stay_open(
+                        cmd_args, timeout=self.chunk_timeout_sec
+                    )
+                except (TimeoutError, RuntimeError, OSError):
+                    self._restart()
+                    chunk_failed = True
+
+            if chunk_failed:
+                self._fallback_single_raw_previews(chunk, results, errors)
+                continue
+
+            if stderr_text.strip():
+                classified = classify_exiftool_error(stderr_text)
+                if isinstance(classified, ExifToolSystemIOError):
+                    raise classified
+                self._fallback_single_raw_previews(chunk, results, errors)
+                continue
+
+            try:
+                records = json.loads(stdout_text)
+            except json.JSONDecodeError:
+                self._fallback_single_raw_previews(chunk, results, errors)
+                continue
+
+            if not isinstance(records, list) or len(records) != len(chunk):
+                self._fallback_single_raw_previews(chunk, results, errors)
+                continue
+
+            for (orig_path, _), rec in zip(chunk, records, strict=True):
+                if not isinstance(rec, dict):
+                    errors[orig_path] = ExifToolCorruptedFileError("Malformed ExifTool record")
+                    continue
+                rec_err = _extract_record_error(rec)
+                if rec_err is not None:
+                    errors[orig_path] = rec_err
+                    continue
+                preview_payload: bytes | None = None
+                for tag_key in ("PreviewImage", "JpgFromRaw"):
+                    raw_val = rec.get(tag_key)
+                    if not isinstance(raw_val, str) or not raw_val:
+                        continue
+                    if raw_val.startswith("base64:"):
+                        try:
+                            decoded = base64.b64decode(raw_val[7:], validate=False)
+                        except ValueError as exc:
+                            errors[orig_path] = ExifToolCorruptedFileError(
+                                f"Invalid base64 preview payload for {orig_path}: {exc}"
+                            )
+                            preview_payload = b""
+                            break
+                        if decoded:
+                            preview_payload = decoded
+                            break
+                    else:
+                        encoded = raw_val.encode("utf-8", errors="ignore")
+                        if encoded:
+                            preview_payload = encoded
+                            break
+                if orig_path not in errors:
+                    results[orig_path] = preview_payload if preview_payload else None
+
+        return results, errors
+
+    def _fallback_single_raw_previews(
+        self,
+        chunk: list[tuple[Path, str]],
+        results: dict[Path, bytes | None],
+        errors: dict[Path, Exception],
+    ) -> None:
+        for orig_path, _abs_p in chunk:
+            try:
+                results[orig_path] = self.extract_raw_preview(orig_path)
+            except ExifToolSystemIOError:
+                raise
+            except Exception as exc:
+                errors[orig_path] = exc

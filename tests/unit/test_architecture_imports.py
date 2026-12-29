@@ -24,7 +24,11 @@ def _collect_imports(py_file: Path) -> tuple[set[str], set[tuple[str, str]]]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     imported: set[str] = set()
     imported_names: set[tuple[str, str]] = set()
-    rel_parts = py_file.relative_to(PKG_ROOT.parent).parts[:-1]
+    rel_parts = (
+        py_file.relative_to(PKG_ROOT.parent).parts[:-1]
+        if py_file.is_relative_to(PKG_ROOT.parent)
+        else py_file.relative_to(REPO_ROOT).parts[:-1]
+    )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -219,9 +223,25 @@ def test_readonly_archive_fs_exposes_zero_mutating_methods() -> None:
             )
 
 
-def test_stage3_agent_prefs_and_remaining_stage4_boundary() -> None:
-    """Verify Stage 3 enables agent/ and prefs/chat CLI while keeping Stage 4 eval script absent."""
-    assert not (REPO_ROOT / "scripts" / "run_evals.py").exists()
+def test_stage4_evals_and_imports() -> None:
+    """Verify Stage 3/4 modules, CLI commands, and clean scripts/run_evals.py boundaries."""
+    eval_script = REPO_ROOT / "scripts" / "run_evals.py"
+    assert eval_script.exists(), "Expected Stage 4 scripts/run_evals.py"
+
+    eval_imports, _eval_names = _collect_imports(eval_script)
+    forbidden_eval_prefixes = (
+        "sqlite3",
+        "photo_library_agent.db",
+        "photo_library_agent.pipeline.stage8_execute",
+    )
+    for mod in eval_imports:
+        for prefix in forbidden_eval_prefixes:
+            assert mod != prefix and not mod.startswith(f"{prefix}."), (
+                f"scripts/run_evals.py imported forbidden module {mod!r}"
+            )
+    eval_text = eval_script.read_text(encoding="utf-8")
+    assert "validate_loopback_http_url" in eval_text
+    assert "unload_model" in eval_text
 
     required_stage3 = [
         PKG_ROOT / "tools" / "vlm_provider.py",

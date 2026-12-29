@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from photo_library_agent.contracts import NeedsDateFilter, NeedsDateResolution, StagingJournalRecord
@@ -1026,3 +1027,111 @@ def test_audit_regressions_reentry_mixed_tz_cross_clutter_and_stage7_fallbacks(
         assert "(0002)" in Path(re_arc[ma_corrupt_vid.name].target_path).name
         assert "(0003)" in Path(re_arc["a_first_night.jpg"].target_path).name
         assert any(w.code == "vlm_video_approx_fallback" for w in p_re.warnings)
+
+
+def test_m12_pool_backfill_mixed_raw_inbox_and_volume_io_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify >8-file open_decode_pool backfill, mixed _inbox RAW batch, & VolumeIO rollback."""
+    from photo_library_agent.errors import VolumeIOError
+
+    cfg = make_workspace_config(tmp_path, batch_tz="+02:00", vlm_enabled=True)
+    # Seed 10 archive JPEGs + 1 valid SubIFD DNG + 1 previewless DNG (>8 triggers open_decode_pool)
+    jan_dir = cfg.archive_root / "2026" / f"12 {UKRAINIAN_MONTHS[12]}" / "2026-12-01"
+    jan_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(10):
+        jpg = jan_dir / f"2026-12-01 (10-00-{i:02d}).jpg"
+        _render_scene_bytes(400 + i, (128, 96)).save(jpg, format="JPEG", quality=92)
+        seed_exif_tags(jpg, {"EXIF:DateTimeOriginal": f"2026:12:01 10:00:{i:02d}"})
+
+    arc_raw_ok = jan_dir / "2026-12-01 (10-01-00).dng"
+    buf_arc = io.BytesIO()
+    _render_scene_bytes(420, (256, 192)).save(buf_arc, format="JPEG", quality=92)
+    write_synthetic_dng(
+        arc_raw_ok,
+        preview_size=(256, 192),
+        preview_bytes=buf_arc.getvalue(),
+        tags={"EXIF:DateTimeOriginal": "2026:12:01 10:01:00"},
+    )
+    arc_raw_xmp = arc_raw_ok.with_name(f"{arc_raw_ok.name}.xmp")
+    write_synthetic_xmp(arc_raw_xmp, "2026:12:01 10:01:00+02:00")
+
+    arc_raw_none = jan_dir / "2026-12-01 (10-02-00).dng"
+    write_synthetic_dng(arc_raw_none, tags={"EXIF:DateTimeOriginal": "2026:12:01 10:02:00"})
+
+    stub_vlm = _StubVLMProvider()
+    with PhotoLibraryCore(cfg, vlm_provider=stub_vlm) as core:
+        s1 = core.index_archive(backfill_phash=False)
+        assert s1.new_indexed == 12
+        # Clear JPEGs & valid DNG pHashes to exercise >8-item open_decode_pool backfill cleanly
+        s2 = core.index_archive(backfill_phash=True)
+        assert s2.skipped_unchanged == 12
+        items_by_name = {Path(r.path).name: r for r in core.db.list_archive_items()}
+        assert items_by_name["2026-12-01 (10-00-00).jpg"].perceptual_hash is not None
+        assert items_by_name[arc_raw_ok.name].perceptual_hash is not None
+        assert items_by_name[arc_raw_none.name].perceptual_hash is None
+
+        # CODE-004: Corrupt raw bytes keeping identical (size, mtime) while changing paired XMP ->
+        # exercises XMP-only fast branch + verifies corrupt_logged/new_indexed accounting.
+        import os
+
+        orig_rec = next(
+            r for r in core.db.list_archive_items() if Path(r.path).name == arc_raw_ok.name
+        )
+        with core.db.transaction() as conn:
+            conn.execute(
+                "UPDATE archive_items SET perceptual_hash = NULL WHERE path = ?",
+                (orig_rec.path,),
+            )
+        corrupt_payload = (b"II*\x00\x08\x00\x00\x00\xff\xff" + b"\x00" * orig_rec.size)[
+            : orig_rec.size
+        ]
+        arc_raw_ok.write_bytes(corrupt_payload)
+        os.utime(arc_raw_ok, ns=(orig_rec.mtime, orig_rec.mtime))
+        arc_raw_xmp.write_text(arc_raw_xmp.read_text() + "\n<!-- xmp change -->", encoding="utf-8")
+        s_xmp = core.index_archive(backfill_phash=True)
+        assert s_xmp.corrupt_logged == 1
+        assert s_xmp.new_indexed == 0
+
+        # TEST-003: VolumeIOError during pool backfill rolls back transaction cleanly
+        with core.db.transaction() as conn:
+            conn.execute("UPDATE archive_items SET perceptual_hash = NULL")
+
+        def _boom_pool(*_a: object, **_kw: object) -> object:
+            raise VolumeIOError("simulated volume abort in backfill")
+
+        monkeypatch.setattr("photo_library_agent.core.decode_phash_batch", _boom_pool)
+        with pytest.raises(VolumeIOError, match="simulated volume abort"):
+            core.index_archive(backfill_phash=True)
+        monkeypatch.undo()
+        assert all(r.perceptual_hash is None for r in core.db.list_archive_items())
+
+        # TEST-004: Mixed valid, previewless, and corrupt-preview DNGs in _inbox/ stage2_dedup
+        in_ok = cfg.inbox_dir / "mix_ok.dng"
+        in_none = cfg.inbox_dir / "mix_none.dng"
+        in_bad_prev = cfg.inbox_dir / "mix_badprev.dng"
+        in_bad_hdr = cfg.inbox_dir / "mix_badhdr.dng"
+        buf_in = io.BytesIO()
+        _render_scene_bytes(430, (256, 192)).save(buf_in, format="JPEG", quality=92)
+        write_synthetic_dng(
+            in_ok,
+            preview_size=(256, 192),
+            preview_bytes=buf_in.getvalue(),
+            tags={"EXIF:DateTimeOriginal": "2026:12:05 11:00:00"},
+        )
+        write_synthetic_dng(in_none, tags={"EXIF:DateTimeOriginal": "2026:12:05 11:01:00"})
+        write_synthetic_dng(
+            in_bad_prev,
+            preview_size=(256, 192),
+            preview_bytes=b"\xff\xd8\xffbroken-preview-data" * 10,
+            tags={"EXIF:DateTimeOriginal": "2026:12:05 11:02:00"},
+        )
+        in_bad_hdr.write_bytes(b"corrupt-raw-header")
+
+        plan_mix = core.plan_inbox_ingest()
+        arc_mix = {Path(a.source_path).name for a in plan_mix.archive_actions}
+        rev_mix = {Path(a.source_path).name: a for a in plan_mix.review_actions}
+        assert "mix_ok.dng" in arc_mix
+        assert "mix_none.dng" in arc_mix
+        assert rev_mix["mix_badprev.dng"].review_bucket == "corrupted"
+        assert rev_mix["mix_badhdr.dng"].review_bucket == "corrupted"

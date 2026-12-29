@@ -20,6 +20,7 @@ from photo_library_agent.tools.exiftool_adapter import ExifToolBatchAdapter
 from photo_library_agent.tools.media_decoder import (
     PHASH_ALGO_VERSION,
     CorruptedImageError,
+    DecodedImageInfo,
     DecodedPhashInfo,
     QualityMetrics,
     chunked_hamming_similarity,
@@ -27,10 +28,13 @@ from photo_library_agent.tools.media_decoder import (
     compute_phash_from_bytes,
     compute_quality_metrics,
     decode_phash_batch,
+    decode_pixel_hashes_batch,
     encode_image_for_vlm,
     extract_raw_preview_and_phash,
+    extract_raw_previews_and_phashes_batch,
     int64_to_uint64,
     iter_hamming_similarity_chunks,
+    open_decode_pool,
     uint64_to_int64,
 )
 from tests.fixtures.synthetic import write_synthetic_dng
@@ -315,6 +319,9 @@ def test_phash_alpha_compositing_decompression_bomb_rawpy_bitmap_and_volume_io(
         def submit(self, fn: object, p: Path) -> _BoomFuture:
             return _BoomFuture(p.name)
 
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            return None
+
     monkeypatch.setattr(media_decoder, "ProcessPoolExecutor", _BoomPool)
     batch_10 = [small_png.with_name(f"b{i}.png") for i in range(10)]
     for p in batch_10:
@@ -400,13 +407,24 @@ def test_dec049_raw_preview_quality_threshold_and_vlm_encoding(tmp_path: Path) -
     )
 
     with ExifToolBatchAdapter() as et:
-        # Low-res (< 1024px) RAW skips deterministic blur/exposure while STILL encoding for VLM.
+        # Low-res (< 1024px) incl. exact 1023px skips deterministic metrics while encoding for VLM.
+        edge_1023 = write_synthetic_dng(
+            tmp_path / "edge_1023.dng", preview_size=(1023, 768), preview_color=(80, 90, 100)
+        )
+        edge_1024 = write_synthetic_dng(
+            tmp_path / "edge_1024.dng",
+            preview_size=(1024, 768),
+            preview_bytes=buf_hi.getvalue(),
+        )
         assert compute_quality_metrics(low_prev, is_raw=True, exiftool=et) is None
+        assert compute_quality_metrics(edge_1023, is_raw=True, exiftool=et) is None
         assert encode_image_for_vlm(low_prev, is_raw=True, exiftool=et) is not None
 
         # High-res (>= 1024px) RAW evaluates deterministic metrics cleanly.
         q_hi = compute_quality_metrics(hi_prev, is_raw=True, exiftool=et)
+        q_1024 = compute_quality_metrics(edge_1024, is_raw=True, exiftool=et)
         assert q_hi is not None and (q_hi.width, q_hi.height) == (1280, 960)
+        assert q_1024 is not None and (q_1024.width, q_1024.height) == (1280, 960)
 
         # Absent preview returns None safely on both paths.
         assert compute_quality_metrics(no_prev, is_raw=True, exiftool=et) is None
@@ -456,3 +474,76 @@ def test_rec601_non_gray_cutoffs_and_exact_3x3_reflect_laplacian_variance(tmp_pa
     )
     expected_var = float(np.var(expected_interior_lap, dtype=np.float64))
     assert q_mat.blur_laplacian_score == pytest.approx(expected_var, rel=1e-6)
+
+
+def test_batch_raw_preview_phashes_and_persistent_decode_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify batched ExifTool RAW pHashes, pool abort cancel_futures & rawpy VolumeIOError."""
+    raw_ok = write_synthetic_dng(
+        tmp_path / "ok.dng", preview_size=(160, 120), preview_color=(45, 90, 150)
+    )
+    raw_none = write_synthetic_dng(tmp_path / "none.dng")
+    raw_bad = tmp_path / "bad.dng"
+    raw_bad.write_bytes(b"corrupt-dng-header")
+
+    with ExifToolBatchAdapter() as et:
+        res = extract_raw_previews_and_phashes_batch([raw_bad, raw_ok, raw_none], exiftool=et)
+        assert isinstance(res[raw_ok], DecodedPhashInfo)
+        assert res[raw_none] is None
+        assert isinstance(res[raw_bad], CorruptedImageError)
+
+    # Reuse one open_decode_pool across two >8-file batches without worker recycling deadlocks
+    pngs: list[Path] = []
+    for i in range(10):
+        p = tmp_path / f"pool_{i:02d}.png"
+        Image.new("RGB", (24, 24), (10 + i * 20, 80, 120)).save(p, format="PNG")
+        pngs.append(p)
+    with open_decode_pool() as pool:
+        first_pix = decode_pixel_hashes_batch(pngs, include_phash=True, pool=pool)
+        second_ph = decode_phash_batch(pngs, pool=pool)
+    assert all(isinstance(first_pix[p], DecodedImageInfo) for p in pngs)
+    assert all(isinstance(second_ph[p], DecodedPhashInfo) for p in pngs)
+
+    # VolumeIOError from batch ExifTool adapter must propagate loudly
+    class _BoomExifTool:
+        def extract_raw_previews_batch(
+            self, _paths: list[Path]
+        ) -> tuple[dict[Path, bytes | None], dict[Path, Exception]]:
+            raise VolumeIOError("simulated volume I/O")
+
+    with pytest.raises(VolumeIOError, match="simulated volume"):
+        extract_raw_previews_and_phashes_batch([raw_ok], exiftool=_BoomExifTool())  # type: ignore[arg-type]
+
+    # rawpy OSError with _VOLUME_ERRNOS (EIO) raises VolumeIOError rather than CorruptedImageError
+    import rawpy
+
+    def _raise_rawpy_eio(_p: str) -> object:
+        raise OSError(errno.EIO, "Raw device I/O error")
+
+    monkeypatch.setattr(rawpy, "imread", _raise_rawpy_eio)
+    with pytest.raises(VolumeIOError, match="Volume I/O"):
+        extract_raw_preview_and_phash(raw_none)
+    monkeypatch.undo()
+
+    # open_decode_pool cancels queued futures when aborted with VolumeIOError
+    shutdown_calls: list[dict[str, object]] = []
+
+    class _AbortFuture:
+        def result(self) -> object:
+            raise VolumeIOError("pool decode EIO")
+
+    class _TrackingPool:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def submit(self, _fn: object, _p: Path) -> _AbortFuture:
+            return _AbortFuture()
+
+        def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+            shutdown_calls.append({"wait": wait, "cancel_futures": cancel_futures})
+
+    monkeypatch.setattr(media_decoder, "ProcessPoolExecutor", _TrackingPool)
+    with pytest.raises(VolumeIOError, match="pool decode EIO"), open_decode_pool() as pool2:
+        decode_pixel_hashes_batch(pngs, include_phash=True, pool=pool2)  # type: ignore[arg-type]
+    assert shutdown_calls == [{"wait": True, "cancel_futures": True}]

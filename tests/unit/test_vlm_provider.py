@@ -204,13 +204,14 @@ def test_ollama_vision_fencing_tournament_native_and_fallback_tools_proxy_bypass
         with pytest.raises(ValueError, match="at least one"):
             adapter.pick_burst_keeper([])
 
-        # Tournament across 6 frames (> 4 chunk cap): [0..3]->3, [4..5]->5, final [3, 5]->5.
+        # Pairwise tournament across 6 frames (<= 4 cap, avoids 4096-ctx overflow):
+        # [0,1]->1, [2,3]->3, [4,5]->5; next [1,3]->3; final [3,5]->5 (5 calls).
         frames = [
             BurstFrameInput(index=i, filename=f"f{i}.jpg", image_jpeg_b64="QUJD") for i in range(6)
         ]
         keeper = adapter.pick_burst_keeper(frames)
         assert keeper.selected_index == 5
-        assert turn_counter == 3
+        assert turn_counter == 5
 
         # Native tools parsing (both stringified JSON args and dict args).
         native_turn = adapter.chat_with_tools(
@@ -391,3 +392,86 @@ def test_ollama_blocks_redirects_invalid_timeouts_http_errors_and_size_caps(
         adapter = OllamaModelAdapter(base_url="http://127.0.0.1:11434")
         with pytest.raises(VLMProviderError, match="exceeded"):
             adapter.unload_model()
+
+
+def test_ollama_odd_tournament_history_fallback_and_policy_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify odd bye rounds, fallback message flattening, non-dict tool_calls & PolicyError."""
+    from photo_library_agent.errors import PolicyError
+
+    with pytest.raises(PolicyError, match="empty"):
+        OllamaModelAdapter(model="   ")
+    with pytest.raises(PolicyError, match="loopback"):
+        OllamaModelAdapter(base_url="https://example.com")
+
+    saw_messages: list[list[dict[str, Any]]] = []
+
+    def _handle(
+        _path: str, body: dict[str, Any], _hdrs: dict[str, str]
+    ) -> tuple[int, dict[str, str], bytes]:
+        msgs = body["messages"]
+        if body.get("tools"):
+            if msgs[-1].get("content") == "bad_native_tc":
+                return 200, {}, json.dumps({"message": {"tool_calls": [123]}}).encode()
+            return (
+                400,
+                {"Content-Type": "application/json"},
+                b'{"error":"model does not support tools"}',
+            )
+        saw_messages.append(msgs)
+        sys_msg = msgs[0]["content"]
+        if "selected_index" in sys_msg:
+            return 200, {}, json.dumps({"message": {"content": '{"selected_index": 0}'}}).encode()
+        if len(msgs) >= 4 and msgs[2].get("role") == "assistant":
+            return (
+                200,
+                {},
+                json.dumps(
+                    {"message": {"content": '{"content": "done", "tool_calls": []}'}}
+                ).encode(),
+            )
+        return (
+            200,
+            {},
+            json.dumps({"message": {"content": "raw summary ok"}}).encode(),
+        )
+
+    with _mock_loopback_http(monkeypatch, _handle):
+        adapter = OllamaModelAdapter(base_url="http://127.0.0.1:11434", model="gemma3:4b")
+        # Odd 3-frame bye tournament preserving non-contiguous original frame indices
+        frames = [
+            BurstFrameInput(index=10, filename="a.jpg", image_jpeg_b64="QUJD"),
+            BurstFrameInput(index=20, filename="b.jpg", image_jpeg_b64="QUJD"),
+            BurstFrameInput(index=30, filename="c.jpg", image_jpeg_b64="QUJD"),
+        ]
+        assert adapter.pick_burst_keeper(frames).selected_index == 10
+
+        # Non-dict item in tool_calls must raise VLMProviderError rather than silent drop
+        with pytest.raises(VLMProviderError, match="must be an object"):
+            adapter.chat_with_tools(
+                [{"role": "user", "content": "bad_native_tc"}], tools=[{"type": "fn"}]
+            )
+
+        # Fallback path triggered by unsupported native tools + assistant tool_calls history
+        turn = adapter.chat_with_tools(
+            [
+                {"role": "system", "content": "Base rule"},
+                {"role": "user", "content": "Check"},
+                {
+                    "role": "assistant",
+                    "content": "Calling tool",
+                    "tool_calls": [{"name": "get_preferences", "arguments": {}}],
+                },
+                {"role": "tool", "tool_name": "get_preferences", "content": '{"ok":true}'},
+            ],
+            tools=[{"type": "fn"}],
+        )
+        assert turn.content == "done"
+        assert "[Requested tool calls]:" in saw_messages[-1][2]["content"]
+        assert "[Tool result: get_preferences]" in saw_messages[-1][3]["content"]
+
+        # Subsequent call with tools=None uses plain fallback directly without probing tools
+        turn_none = adapter.chat_with_tools([{"role": "user", "content": "Summary"}], tools=None)
+        assert turn_none.content == "raw summary ok"
+        assert turn_none.tool_calls == []

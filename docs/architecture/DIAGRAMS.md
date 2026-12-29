@@ -25,9 +25,9 @@ flowchart LR
     end
 
     subgraph EXT_PROC["External Local Process Integrations (macOS arm64)"]
-        EXIF["ExifTool Daemon (-stay_open True 13.59+)"]
+        EXIF["ExifTool Daemon (-stay_open True 13.68+)"]
         FFM["FFmpeg / FFprobe (M1.2 Video Keyframes)"]
-        OLLAMA["Ollama Daemon (127.0.0.1:11434 loopback, 2B-4B Q4 ~2-3.2 GB, unloaded on index)"]
+        OLLAMA["Ollama Daemon (127.0.0.1:11434 loopback, default gemma3:4b Q4 ~3.4 GB, unloaded on index)"]
     end
 
     subgraph STORAGE["Local Storage & Sync Contours (APFS)"]
@@ -153,7 +153,7 @@ flowchart TD
 
     subgraph L5["Layer 5: Tools Facade & Local Backends"]
         MAGIC["MagicBytesInspector (4 KB Pure-Python Prefilter)"]
-        EXIF["ExifToolBatchAdapter (1 persistent -stay_open True 13.59+)"]
+        EXIF["ExifToolBatchAdapter (1 persistent -stay_open True 13.68+)"]
         DEC["MediaDecoder & Metrics (Pillow + pillow-heif + rawpy + [M1.2] NumPy)"]
         TZ["Video & TZ Tools (timezonefinder offline + [M1.2] FFmpeg/FFprobe)"]
         VLM["LocalModelProvider ([M1.2] Ollama 127.0.0.1 loopback, 2B-4B Q4)"]
@@ -204,14 +204,14 @@ flowchart TD
 ```mermaid
 classDiagram
     class TyperCLI {
-        +setup_CR002(library, incoming)
-        +config_show_CR002()
+        +setup_CR002(library, incoming, data_dir, profile, tz, clear_tz, yes, json)
+        +config_show_CR002(json)
         +reconcile()
         +index() "[M1.2: --backfill-phash]"
         +ingest(tz, yes, json)
         +apply(plan_token)
         +needs_date_list(filter)
-        +needs_date_resolve(filter, action_incl_use_mtime)
+        +needs_date_resolve(filter, action_incl_use_mtime, confirm_pre_1995, tz, yes, json)
         +prefs_show_M12(json)
         +prefs_set_M12(key, value, json)
         +prefs_reset_M12(key_or_all, json)
@@ -308,9 +308,11 @@ classDiagram
     class ExifToolBatchAdapter {
         <<SingleStayOpenProcess>>
         -process: Popen
-        +read_tags(paths) list
-        +write_tags_staged(tmp_path, tags) void
+        +read_tags(path) dict
+        +read_tags_batch(paths) tuple
+        +write_tags_staged(staged_path, tags, is_xmp) void
         +extract_raw_preview(raw_path) bytes
+        +extract_raw_previews_batch(paths, batch_size) tuple
     }
 
     class MagicBytesInspector {
@@ -321,10 +323,12 @@ classDiagram
     class MediaDecoder {
         <<PillowHeifNumPy>>
         +compute_pixel_hash_and_dims(path, include_phash) DecodedImageInfo
-        +decode_pixel_hashes_batch(paths, include_phash) dict
+        +decode_pixel_hashes_batch(paths, include_phash, pool) dict
         +compute_phash_dct64_v1(path) DecodedPhashInfo
-        +decode_phash_batch(paths) dict
+        +decode_phash_batch(paths, pool) dict
         +extract_raw_preview_and_phash(raw_path, exiftool) DecodedPhashInfo
+        +extract_raw_previews_and_phashes_batch(raw_paths, exiftool) dict
+        +open_decode_pool() Iterator
         +iter_hamming_similarity_chunks(queries, corpus, chunk_size) Iterator
         +chunked_hamming_similarity(queries, corpus, chunk_size) ndarray
         +compute_quality_metrics(path, is_raw, exiftool) QualityMetrics
@@ -534,8 +538,15 @@ erDiagram
         int id PK
         text path UK "Relative POSIX NFC path"
         text media_type "photo or video"
+        text format_ext
         int size
         int mtime "mtime_ns"
+        int width
+        int height
+        text exif_make
+        text exif_model
+        int is_unreadable
+        text error_note
         text original_sha256 "Indexed byte_exact"
         text post_edit_sha256 "Indexed"
         text xmp_sha256 "NULL if no archived .xmp"
@@ -575,6 +586,7 @@ erDiagram
         text current_path
         int file_size
         text staged_tmp_path
+        text staged_xmp_tmp_path
         text target_path
         text xmp_source_path
         text xmp_target_path

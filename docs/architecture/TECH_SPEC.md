@@ -1,7 +1,7 @@
 # Technical Specification (`TECH_SPEC.md`): Photo Library Organizer Agent
 
 **Status:** `v1.1 (Phase 2 Architecture + M1.2 CR-001/CR-002 Sync)`  
-**Target Platform:** macOS Apple Silicon (`arm64`, 8 GB Unified Memory baseline), Python `>= 3.12` (`uv`), `ExifTool` (`>= 13.59`), `FFmpeg`/`FFprobe` (M1.2), Local `Ollama` (M1.2)  
+**Target Platform:** macOS Apple Silicon (`arm64`, 8 GB Unified Memory baseline), Python `>= 3.12` (`uv`), `ExifTool` (`>= 13.68`), `FFmpeg`/`FFprobe` (M1.2), Local `Ollama` (M1.2)  
 **Authoritative Upstream Specs:** [intent_baseline.md](../requirements/intent_baseline.md) (`v1.12`), [domain_rules.md](../requirements/domain_rules.md), [prd.md](../requirements/prd.md) (`v1.0`), [use_cases.md](../requirements/use_cases.md), [decision_log.md](../requirements/decision_log.md) (`DEC-001`..`DEC-055`), [CR-001](../changes/CR-001-needs-date-use-mtime.md), [CR-002](../changes/CR-002-ux-cli-flags-profile-and-datadir.md)  
 **Architecture Decisions:** [ADR-001](adr/ADR-001-sqlite-library-index-and-journal.md) .. [ADR-005](adr/ADR-005-local-vlm-provider-8gb-apple-silicon.md)
 
@@ -12,9 +12,9 @@
 ### 1.1 Hardware & Runtime Baseline
 - **Primary Workstation:** Apple M1 (`arm64`), **8 GB Unified Memory**, macOS (`APFS`), local SSD.
 - **Memory Budget Invariant:**
-  - `M1.1` / Indexing processes MUST stay `<= 1.5 GB` peak RSS (`NFR-1`) via streaming hashing, bounded decoding pools (`<= 4` workers with `max_tasks_per_child=200`, immediate `img.close()`), and SQLite cache caps (`~32 MB`).
+  - `M1.1` / Indexing processes MUST stay `<= 1.5 GB` peak RSS (`NFR-1`) via streaming hashing, bounded decoding pools (`<= 4` `spawn` workers reused across chunks with immediate `img.close()`), and SQLite cache caps (`~32 MB`).
   - `M1.2` Local VLM/LLM inference runs strictly sequentially via unconditional loopback `Ollama` (`ADR-005`) using **one shared 2B–4B Q4 multimodal model** (`~2.0–3.2 GB`) behind the single `LocalModelProvider` interface for both `AgentExecutor` and vision stages (never holding two separate models resident simultaneously). `AgentExecutor` / `PhotoLibraryCore` MUST call `unload_model()` (`keep_alive: "0"`) before `index_archive` and `Stage 1–2` (and after planning completes) so `Ollama` stays at `0 MB` during indexing and macOS + Python + VLM fit cleanly inside 8 GB RAM without swap thrashing.
-- **Python Compatibility Policy:** `pyproject.toml` declares `requires-python = ">=3.12"`. At Milestone 1.1 bootstrap (`uv sync`), verify prebuilt `arm64` binary wheels (`pillow-heif`, `rawpy`, `numpy`, `pydantic`) on Python `3.14`; if any C-extension wheel lags `3.14`, pin the virtual environment to `3.12` (`uv python pin 3.12`).
+- **Python Compatibility Policy:** `pyproject.toml` declares `requires-python = ">=3.12"`; `.python-version` (`3.14`) and `uv.lock` pin prebuilt `arm64` (`cp314`) binary wheels (`pillow-heif`, `rawpy`, `numpy`, `pydantic`).
 
 ### 1.2 Milestone Capability Split (`M1.1` vs `M1.2`)
 
@@ -120,7 +120,7 @@ photo-library-agent/
 │   │   └── vlm_provider.py            # [M1.2 only] LocalModelProvider protocol + loopback Ollama adapter
 │   ├── agent/                         # [M1.2 only] ReAct AgentExecutor (__init__.py, tools.py, executor.py) + confirmation-gated preference tools
 │   └── cli/
-│       └── app.py                     # Typer CLI commands (--library/--incoming + aliases, setup, config show, M1.2 prefs/chat) & Rich formatters (imports core/contracts/config/errors only)
+│       └── app.py                     # Typer CLI commands (--library/--incoming + aliases, setup, config show, M1.2 prefs/chat) & Rich formatters (imports core/agent/guardrails/contracts/config/errors)
 ├── scripts/
 │   ├── privacy_check.py               # Public-repo guard (media/DB/env/.DS_Store/secrets/PII check)
 │   ├── gen_synthetic_archive.py       # NFR-1 synthetic 100k tree generator (for EVALS.md benchmark)
@@ -412,9 +412,9 @@ Every file in `_inbox/` passes through a lightweight (~60-line) 4 KB header pref
 
 ### 5.2 Persistent `ExifToolBatchAdapter`, Decoder Guard & Error Classification
 
-- Spawned as **one** persistent `exiftool -stay_open True -@ - -common_args -charset filename=UTF8 -charset iptc=UTF8 -G1 -a -s -n -json` process in the coordinator, processing chunks of 50–100 paths per `-execute<id>` (with per-chunk timeout, process restart on hang, and single-file read fallback if a chunk fails—scaling `> 1` `ExifTool` daemon only if local 100k benchmarks prove it necessary).
+- Spawned as **one** persistent `exiftool -stay_open True -@ - -common_args -charset filename=UTF8 -charset iptc=UTF8` process in the coordinator feeding `-q` quiet-batch reads (`-G1 -a -s -n -json` plus batched `-b -PreviewImage -JpgFromRaw`) in chunks of up to 64 paths per `-execute<id>` (with per-chunk timeout, process restart on hang, and single-file fallback only on actual chunk errors/stderr warnings).
 - **Arg-Injection & Stream Safety (`ADR-002`):** Every path passed to `ExifTool` is canonicalized to an absolute POSIX path (`/...`, never starting with `-` or `@`). Paths containing `\n`, `\r`, or `\0` are strictly prohibited on the `-@ -` stdin stream (falling back to single-file direct `execve` `subprocess.run` without shell for read-only inspection, while Stage 8 metadata writes always operate on UUIDv4 `.tmp_staging/<item_id>.<ext>` filenames). Parse `-G1` group-prefixed JSON keys (`ExifIFD:*`, `IFD0:*`, `XMP-photoshop:*`, `QuickTime:*`, `RIFF:*`) and drain `stderr` asynchronously alongside `-execute<id>` sentinels. M1.2 `FFprobe` invokes `-protocol_whitelist file ... -- <abs_path>` and `FFmpeg` invokes `-protocol_whitelist file ... -i <abs_path>` after `lstat()` non-symlink/regular-file checks, canonical leading-`/` paths, and control-character rejection (`\n`/`\r`/`\0`) with bounded stream capture.
-- **Image Decode Pool & Memory Caps:** Up to `min(4, os.cpu_count())` worker processes (`ProcessPoolExecutor` with `max_tasks_per_child=200`) strictly for `Pillow`/`pillow-heif` decoding during `UC-10` / `Stage 2` (`Stage 8` runs sequentially). `Pillow` enforces `Image.MAX_IMAGE_PIXELS = 100_000_000` (decompression bombs isolate to `_review/corrupted/`) and calls `img.close()` immediately after RGB byte extraction (`<= 1.5 GB` RSS).
+- **Image Decode Pool & Memory Caps:** Up to `min(4, os.cpu_count())` `spawn` worker processes (`open_decode_pool()` reused across chunks during `UC-10` / `Stage 2`, omitting `max_tasks_per_child` on Python 3.14 macOS to prevent worker-recycle deadlocks; `Stage 8` runs sequentially). `Pillow` enforces `Image.MAX_IMAGE_PIXELS = 100_000_000` (decompression bombs isolate to `_review/corrupted/`) and calls `img.close()` immediately after RGB byte extraction (`<= 1.5 GB` RSS; verified `839 MB` peak across 100k backfill).
 - **Error Classifier:**
   1. `SystemIOError` (`errno` / stderr containing `No space left on device`, `Permission denied`, `Read-only file system`, `Input/output error`, `Device not configured`) → **Immediate Stage 8 Volume Abort**.
   2. `UnsupportedTagOrContainerError` (on `.png` / `.3gp` when writing `EXIF:*` / `Keys:*` / `XMP:*` yields ExifTool `"Writing of ... is not yet supported"` / `"Can't currently write"` without structural corruption) → **Triggers `DEC-030` `.xmp` fallback**.
@@ -612,4 +612,4 @@ Because `photo-library-agent` is a **Public** GitHub repository:
    - **PR/Push Gate (`linux-ci` on `ubuntu-latest` in `ci.yml`):** Installs `uv`, `libimage-exiftool-perl` (distro apt version), `ffmpeg` (`ffmpeg`/`ffprobe`), and `e2fsprogs`; logs `exiftool -ver` and `ffmpeg -version`; runs `ruff`, `mypy --strict`, full `pytest` suite, **kernel-level case-insensitive APFS-parity tests on loopback `ext4 -O casefold` (`chattr +F`)**, and tracked-file privacy/secret guard check.
    - **Non-Blocking macOS CI (`macos-ci` on `macos-15` in `macos-ci.yml`):** Runs on `workflow_dispatch`, off-peak nightly `schedule`, and `v*` release tags (decoupled from PR/main blocking due to GitHub hosted macOS ARM64 queue capacity timeouts); installs `uv`, `exiftool` (`>= 13.59`), and `ffmpeg` via Homebrew and runs full `pytest` + `privacy_check.py`.
    - **Authoritative Local M1 Verification Gate (`./scripts/local_verify.sh`):** Runs natively on Apple Silicon macOS (`APFS`, Unicode NFD/NFC Ukrainian month names `01 Січень`..`12 Грудень`, `fcntl.flock`, `pillow-heif`, `exiftool`, `ffmpeg`) before PR/release merge.
-   - **M1.2 Runtime Configuration Envvars:** `PLA_VLM_URL` (default `http://127.0.0.1:11434`, strict loopback-only), `PLA_VLM_MODEL` (provisional default `qwen3-vl:2b`, pending `EVALS.md §4.3`), `PLA_VLM_ENABLED` (default enabled), and `RuntimeConfig.vlm_timeout_sec` (`30.0s`).
+   - **M1.2 Runtime Configuration Envvars:** `PLA_VLM_URL` (default `http://127.0.0.1:11434`, strict loopback-only), `PLA_VLM_MODEL` (settled default `gemma3:4b` per `EVALS.md §4.4`), `PLA_VLM_ENABLED` (default enabled), and `RuntimeConfig.vlm_timeout_sec` (`120.0s`).

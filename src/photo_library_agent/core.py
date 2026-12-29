@@ -8,7 +8,8 @@ import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import AbstractContextManager, nullcontext, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -59,13 +60,13 @@ from photo_library_agent.tools.magic_bytes import (
 )
 from photo_library_agent.tools.media_decoder import (
     PHASH_ALGO_VERSION,
-    CorruptedImageError,
     DecodedImageInfo,
     DecodedPhashInfo,
     decode_phash_batch,
     decode_pixel_hashes_batch,
-    extract_raw_preview_and_phash,
+    extract_raw_previews_and_phashes_batch,
     is_pixel_hash_supported,
+    open_decode_pool,
     uint64_to_int64,
 )
 from photo_library_agent.tools.vlm_provider import (
@@ -264,223 +265,255 @@ class PhotoLibraryCore:
 
                 total_changed = len(changed_entries)
                 processed_idx = 0
-                for chunk_start in range(0, total_changed, _INDEX_CHUNK_SIZE):
-                    chunk = changed_entries[chunk_start : chunk_start + _INDEX_CHUNK_SIZE]
-                    chunk_to_exiftool = [
-                        abs_p
-                        for _rel, abs_p, _st, prev, _has_xmp in chunk
-                        if prev is None or prev.size != _st.st_size or prev.mtime != _st.st_mtime_ns
-                    ]
-                    et_tags: dict[Path, dict[str, object]] = {}
-                    et_errs: dict[Path, Exception] = {}
-                    if chunk_to_exiftool:
-                        raw_tags, raw_errs = self.exiftool.read_tags_batch(chunk_to_exiftool)
-                        et_tags = {p: dict(t) for p, t in raw_tags.items()}
-                        et_errs = dict(raw_errs)
-
-                    chunk_to_pixel = [
-                        abs_p
-                        for _rel, abs_p, st, prev, _has_xmp in chunk
-                        if (prev is None or prev.size != st.st_size or prev.mtime != st.st_mtime_ns)
-                        and abs_p not in et_errs
-                        and is_pixel_hash_supported(abs_p.suffix.lower())
-                    ]
-                    pixel_map = (
-                        decode_pixel_hashes_batch(chunk_to_pixel, include_phash=backfill_phash)
-                        if chunk_to_pixel
-                        else {}
+                needs_pool = total_changed > 8 or (
+                    backfill_phash
+                    and (
+                        len(self.db.list_archive_photo_paths_missing_phash()) > 8
+                        or len(self.db.list_needs_date_missing_phash()) > 8
                     )
+                )
+                pool_cm: AbstractContextManager[ProcessPoolExecutor | None] = (
+                    open_decode_pool() if needs_pool else nullcontext(None)
+                )
+                with pool_cm as decode_pool:
+                    for chunk_start in range(0, total_changed, _INDEX_CHUNK_SIZE):
+                        chunk = changed_entries[chunk_start : chunk_start + _INDEX_CHUNK_SIZE]
+                        chunk_to_exiftool = [
+                            abs_p
+                            for _rel, abs_p, _st, prev, _has_xmp in chunk
+                            if prev is None
+                            or prev.size != _st.st_size
+                            or prev.mtime != _st.st_mtime_ns
+                        ]
+                        et_tags: dict[Path, dict[str, object]] = {}
+                        et_errs: dict[Path, Exception] = {}
+                        if chunk_to_exiftool:
+                            raw_tags, raw_errs = self.exiftool.read_tags_batch(chunk_to_exiftool)
+                            et_tags = {p: dict(t) for p, t in raw_tags.items()}
+                            et_errs = dict(raw_errs)
 
-                    for rel_path, abs_p, st, prev, has_xmp in chunk:
-                        processed_idx += 1
-                        if on_progress is not None:
-                            on_progress(
-                                ProgressEvent(
-                                    stage="index_archive",
-                                    processed_count=processed_idx,
-                                    total_count=total_changed,
-                                    current_item=rel_path,
-                                    message=f"Indexing archive file: {rel_path}",
-                                )
+                        chunk_to_pixel = [
+                            abs_p
+                            for _rel, abs_p, st, prev, _has_xmp in chunk
+                            if (
+                                prev is None
+                                or prev.size != st.st_size
+                                or prev.mtime != st.st_mtime_ns
                             )
+                            and abs_p not in et_errs
+                            and is_pixel_hash_supported(abs_p.suffix.lower())
+                        ]
+                        pixel_map = (
+                            decode_pixel_hashes_batch(
+                                chunk_to_pixel, include_phash=backfill_phash, pool=decode_pool
+                            )
+                            if chunk_to_pixel
+                            else {}
+                        )
 
-                        file_size = int(st.st_size)
-                        file_mtime = int(st.st_mtime_ns)
-                        ext = abs_p.suffix.lower()
-                        media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
-                        xmp_sha: str | None = None
-                        if has_xmp:
-                            xmp_abs_p = xmp_abs_by_rel[f"{rel_path}.xmp"]
+                        for rel_path, abs_p, st, prev, has_xmp in chunk:
+                            processed_idx += 1
+                            if on_progress is not None:
+                                on_progress(
+                                    ProgressEvent(
+                                        stage="index_archive",
+                                        processed_count=processed_idx,
+                                        total_count=total_changed,
+                                        current_item=rel_path,
+                                        message=f"Indexing archive file: {rel_path}",
+                                    )
+                                )
+
+                            file_size = int(st.st_size)
+                            file_mtime = int(st.st_mtime_ns)
+                            ext = abs_p.suffix.lower()
+                            media_type: MediaType = "video" if ext in VIDEO_EXTS else "photo"
+                            xmp_sha: str | None = None
+                            if has_xmp:
+                                xmp_abs_p = xmp_abs_by_rel[f"{rel_path}.xmp"]
+                                try:
+                                    xmp_sha = self.archive_fs.sha256_path(xmp_abs_p)
+                                except VolumeIOError:
+                                    raise
+                                except (OSError, PolicyError):
+                                    xmp_sha = None
+
+                            # Fast XMP-only change update if media bytes stayed identical
+                            if (
+                                prev is not None
+                                and prev.size == file_size
+                                and prev.mtime == file_mtime
+                            ):
+                                self.db.upsert_archive_item(
+                                    prev.model_copy(
+                                        update={"xmp_sha256": xmp_sha, "updated_at": now}
+                                    )
+                                )
+                                if prev.is_unreadable:
+                                    corrupt_logged += 1
+                                else:
+                                    new_indexed += 1
+                                    newly_indexed_paths.add(rel_path)
+                                continue
+
                             try:
-                                xmp_sha = self.archive_fs.sha256_path(xmp_abs_p)
+                                sha = self.archive_fs.sha256_path(abs_p)
                             except VolumeIOError:
                                 raise
-                            except (OSError, PolicyError):
-                                xmp_sha = None
+                            except (OSError, PolicyError) as exc:
+                                sha = ""
+                                prec, _fk, cseq, _exp, _pdt = _parse_canonical_archive_path(
+                                    rel_path
+                                )
+                                self.db.upsert_archive_item(
+                                    ArchiveItemRecord(
+                                        path=rel_path,
+                                        media_type=media_type,
+                                        format_ext=ext,
+                                        size=file_size,
+                                        mtime=file_mtime,
+                                        original_sha256=sha,
+                                        xmp_sha256=xmp_sha,
+                                        date_precision=prec,
+                                        date_source="archive_path",
+                                        counter_seq=cseq,
+                                        is_unreadable=True,
+                                        error_note=str(exc),
+                                        updated_at=now,
+                                    )
+                                )
+                                corrupt_logged += 1
+                                continue
 
-                        # Fast XMP-only change update if media bytes (size, mtime) stayed identical
-                        if prev is not None and prev.size == file_size and prev.mtime == file_mtime:
-                            self.db.upsert_archive_item(
-                                prev.model_copy(update={"xmp_sha256": xmp_sha, "updated_at": now})
-                            )
-                            new_indexed += 1
-                            continue
+                            is_unreadable = False
+                            error_note: str | None = None
+                            pixel_hash: str | None = None
+                            perceptual_hash: int | None = None
+                            width: int | None = None
+                            height: int | None = None
+                            exif_make: str | None = None
+                            exif_model: str | None = None
+                            exif_score = 0
+                            content_id: str | None = None
+                            orig_exif_date: str | None = None
+                            resolved_ts: str | None = None
 
-                        try:
-                            sha = self.archive_fs.sha256_path(abs_p)
-                        except VolumeIOError:
-                            raise
-                        except (OSError, PolicyError) as exc:
-                            sha = ""
-                            prec, _fk, cseq, _exp, _pdt = _parse_canonical_archive_path(rel_path)
-                            self.db.upsert_archive_item(
-                                ArchiveItemRecord(
-                                    path=rel_path,
+                            if abs_p in et_errs:
+                                is_unreadable = True
+                                error_note = str(et_errs[abs_p])
+                            elif is_pixel_hash_supported(ext) and abs_p in pixel_map:
+                                p_res = pixel_map[abs_p]
+                                if isinstance(p_res, DecodedImageInfo):
+                                    pixel_hash = p_res.pixel_hash
+                                    width = p_res.width
+                                    height = p_res.height
+                                    if p_res.perceptual_hash_u64 is not None:
+                                        perceptual_hash = uint64_to_int64(p_res.perceptual_hash_u64)
+                                else:
+                                    is_unreadable = True
+                                    error_note = str(p_res)
+
+                            tags = et_tags.get(abs_p, {})
+                            if not is_unreadable and tags:
+                                cand_view = PipelineCandidate(
+                                    item_id=rel_path,
+                                    scope="inbox",
+                                    source_path=abs_p,
+                                    current_path=abs_p,
+                                    original_inbox_folder=".",
+                                    file_size=file_size,
+                                    mtime_ns=file_mtime,
                                     media_type=media_type,
                                     format_ext=ext,
-                                    size=file_size,
-                                    mtime=file_mtime,
                                     original_sha256=sha,
-                                    xmp_sha256=xmp_sha,
-                                    date_precision=prec,
-                                    date_source="archive_path",
-                                    counter_seq=cseq,
-                                    is_unreadable=True,
-                                    error_note=str(exc),
-                                    updated_at=now,
+                                    width=width,
+                                    height=height,
                                 )
-                            )
-                            corrupt_logged += 1
-                            continue
+                                cand_view.populate_exif_fields(tags)
+                                width = cand_view.width
+                                height = cand_view.height
+                                exif_make = cand_view.exif_make
+                                exif_model = cand_view.exif_model
+                                content_id = cand_view.content_identifier
+                                ext_info = extract_candidate_date(
+                                    cand_view, batch_tz=self.config.batch_tz
+                                )
+                                orig_exif_date = ext_info.original_exif_date
+                                if ext_info.resolved_local is not None:
+                                    resolved_ts = ext_info.resolved_local.isoformat()
+                                exif_score = compute_exif_completeness_score(
+                                    tags,
+                                    has_valid_dto=ext_info.has_valid_dto_for_exif_score,
+                                    gps_coords=cand_view.gps_coords,
+                                )
 
-                        is_unreadable = False
-                        error_note: str | None = None
-                        pixel_hash: str | None = None
-                        perceptual_hash: int | None = None
-                        width: int | None = None
-                        height: int | None = None
-                        exif_make: str | None = None
-                        exif_model: str | None = None
-                        exif_score = 0
-                        content_id: str | None = None
-                        orig_exif_date: str | None = None
-                        resolved_ts: str | None = None
+                            prec, _fk, cseq, _exp, path_dt = _parse_canonical_archive_path(rel_path)
+                            dsrc: DateSource = "archive_path"
+                            approx_bucket = None
+                            if prev is not None:
+                                if prev.date_precision == "day_approx" and prec == "exact":
+                                    prec = "day_approx"
+                                    approx_bucket = prev.approx_bucket
+                                elif (
+                                    prev.date_precision in {"filename_parsed", "shifted_clock"}
+                                    and prec == "exact"
+                                ):
+                                    prec = prev.date_precision
+                                if prev.date_source and prev.date_source != "archive_path":
+                                    dsrc = prev.date_source
+                            if resolved_ts is None and path_dt is not None:
+                                tz = parse_timezone_spec(self.config.batch_tz)
+                                resolved_ts = path_dt.replace(tzinfo=tz).isoformat()
 
-                        if abs_p in et_errs:
-                            is_unreadable = True
-                            error_note = str(et_errs[abs_p])
-                        elif is_pixel_hash_supported(ext) and abs_p in pixel_map:
-                            p_res = pixel_map[abs_p]
-                            if isinstance(p_res, DecodedImageInfo):
-                                pixel_hash = p_res.pixel_hash
-                                width = p_res.width
-                                height = p_res.height
-                                if p_res.perceptual_hash_u64 is not None:
-                                    perceptual_hash = uint64_to_int64(p_res.perceptual_hash_u64)
-                            else:
-                                is_unreadable = True
-                                error_note = str(p_res)
-
-                        tags = et_tags.get(abs_p, {})
-                        if not is_unreadable and tags:
-                            cand_view = PipelineCandidate(
-                                item_id=rel_path,
-                                scope="inbox",
-                                source_path=abs_p,
-                                current_path=abs_p,
-                                original_inbox_folder=".",
-                                file_size=file_size,
-                                mtime_ns=file_mtime,
+                            record = ArchiveItemRecord(
+                                path=rel_path,
                                 media_type=media_type,
                                 format_ext=ext,
-                                original_sha256=sha,
+                                size=file_size,
+                                mtime=file_mtime,
                                 width=width,
                                 height=height,
+                                original_sha256=sha,
+                                post_edit_sha256=prev.post_edit_sha256 if prev else None,
+                                xmp_sha256=xmp_sha,
+                                pixel_hash=pixel_hash,
+                                perceptual_hash=perceptual_hash,
+                                exif_make=exif_make,
+                                exif_model=exif_model,
+                                exif_completeness_score=exif_score,
+                                content_identifier=content_id,
+                                original_exif_date=orig_exif_date,
+                                date_precision=prec,
+                                date_source=dsrc,
+                                approx_bucket=approx_bucket,
+                                resolved_timestamp=resolved_ts,
+                                counter_seq=cseq,
+                                is_unreadable=is_unreadable,
+                                error_note=error_note,
+                                updated_at=now,
                             )
-                            cand_view.populate_exif_fields(tags)
-                            width = cand_view.width
-                            height = cand_view.height
-                            exif_make = cand_view.exif_make
-                            exif_model = cand_view.exif_model
-                            content_id = cand_view.content_identifier
-                            ext_info = extract_candidate_date(
-                                cand_view, batch_tz=self.config.batch_tz
-                            )
-                            orig_exif_date = ext_info.original_exif_date
-                            if ext_info.resolved_local is not None:
-                                resolved_ts = ext_info.resolved_local.isoformat()
-                            exif_score = compute_exif_completeness_score(
-                                tags,
-                                has_valid_dto=ext_info.has_valid_dto_for_exif_score,
-                                gps_coords=cand_view.gps_coords,
-                            )
+                            self.db.upsert_archive_item(record)
+                            if is_unreadable:
+                                corrupt_logged += 1
+                            else:
+                                new_indexed += 1
+                                newly_indexed_paths.add(rel_path)
 
-                        prec, _fk, cseq, _exp, path_dt = _parse_canonical_archive_path(rel_path)
-                        dsrc: DateSource = "archive_path"
-                        approx_bucket = None
-                        if prev is not None:
-                            if prev.date_precision == "day_approx" and prec == "exact":
-                                prec = "day_approx"
-                                approx_bucket = prev.approx_bucket
-                            elif (
-                                prev.date_precision in {"filename_parsed", "shifted_clock"}
-                                and prec == "exact"
-                            ):
-                                prec = prev.date_precision
-                            if prev.date_source and prev.date_source != "archive_path":
-                                dsrc = prev.date_source
-                        if resolved_ts is None and path_dt is not None:
-                            tz = parse_timezone_spec(self.config.batch_tz)
-                            resolved_ts = path_dt.replace(tzinfo=tz).isoformat()
+                    stale_paths = [p for p in existing if p not in seen_paths]
+                    pruned_deleted = self.db.delete_archive_items_by_paths(stale_paths)
 
-                        record = ArchiveItemRecord(
-                            path=rel_path,
-                            media_type=media_type,
-                            format_ext=ext,
-                            size=file_size,
-                            mtime=file_mtime,
-                            width=width,
-                            height=height,
-                            original_sha256=sha,
-                            post_edit_sha256=prev.post_edit_sha256 if prev else None,
-                            xmp_sha256=xmp_sha,
-                            pixel_hash=pixel_hash,
-                            perceptual_hash=perceptual_hash,
-                            exif_make=exif_make,
-                            exif_model=exif_model,
-                            exif_completeness_score=exif_score,
-                            content_identifier=content_id,
-                            original_exif_date=orig_exif_date,
-                            date_precision=prec,
-                            date_source=dsrc,
-                            approx_bucket=approx_bucket,
-                            resolved_timestamp=resolved_ts,
-                            counter_seq=cseq,
-                            is_unreadable=is_unreadable,
-                            error_note=error_note,
-                            updated_at=now,
+                    backfilled_archive = 0
+                    if backfill_phash:
+                        backfilled_archive, backfill_corrupt, marked_unreadable_paths = (
+                            self._backfill_missing_phashes(
+                                now=now,
+                                walked_abs_by_rel=walked_abs_by_rel,
+                                on_progress=on_progress,
+                                decode_pool=decode_pool,
+                            )
                         )
-                        self.db.upsert_archive_item(record)
-                        if is_unreadable:
-                            corrupt_logged += 1
-                        else:
-                            new_indexed += 1
-                            newly_indexed_paths.add(rel_path)
-
-                stale_paths = [p for p in existing if p not in seen_paths]
-                pruned_deleted = self.db.delete_archive_items_by_paths(stale_paths)
-
-                backfilled_archive = 0
-                if backfill_phash:
-                    backfilled_archive, backfill_corrupt, marked_unreadable_paths = (
-                        self._backfill_missing_phashes(
-                            now=now,
-                            walked_abs_by_rel=walked_abs_by_rel,
-                            on_progress=on_progress,
-                        )
-                    )
-                    corrupt_logged += backfill_corrupt
-                    new_indexed -= len(marked_unreadable_paths & newly_indexed_paths)
+                        corrupt_logged += backfill_corrupt
+                        new_indexed -= len(marked_unreadable_paths & newly_indexed_paths)
 
                 # Update monotonic folder_cursors across surviving archive counter files (UC-10)
                 if (
@@ -511,6 +544,7 @@ class PhotoLibraryCore:
         now: str,
         walked_abs_by_rel: Mapping[str, Path],
         on_progress: Callable[[ProgressEvent], None] | None,
+        decode_pool: ProcessPoolExecutor | None = None,
     ) -> tuple[int, int, set[str]]:
         """Populate phash_dct64_v1 on archive_items & NEEDS_DATE rows without hashing SHA."""
         missing_archive = self.db.list_archive_photo_paths_missing_phash()
@@ -542,7 +576,9 @@ class PhotoLibraryCore:
                     self_paths.append((rel_path, abs_p))
 
             phash_map = (
-                decode_phash_batch([abs_p for _rel, abs_p in self_paths]) if self_paths else {}
+                decode_phash_batch([abs_p for _rel, abs_p in self_paths], pool=decode_pool)
+                if self_paths
+                else {}
             )
             updates: list[tuple[int | None, str]] = []
             for rel_path, abs_p in self_paths:
@@ -555,19 +591,22 @@ class PhotoLibraryCore:
                     marked_unreadable.add(rel_path)
                     corrupt_logged += 1
 
+            raw_res_map = (
+                extract_raw_previews_and_phashes_batch(
+                    [abs_p for _rel, abs_p in raw_paths], exiftool=self.exiftool
+                )
+                if raw_paths
+                else {}
+            )
             for rel_path, abs_p in raw_paths:
-                try:
-                    raw_info = extract_raw_preview_and_phash(abs_p, exiftool=self.exiftool)
-                except VolumeIOError:
-                    raise
-                except CorruptedImageError as exc:
-                    self.db.mark_archive_item_unreadable(rel_path, str(exc), updated_at=now)
+                raw_info = raw_res_map[abs_p]
+                if isinstance(raw_info, Exception):
+                    self.db.mark_archive_item_unreadable(rel_path, str(raw_info), updated_at=now)
                     marked_unreadable.add(rel_path)
                     corrupt_logged += 1
-                else:
-                    if raw_info is not None:
-                        updates.append((uint64_to_int64(raw_info.perceptual_hash_u64), rel_path))
-                        backfilled_archive += 1
+                elif raw_info is not None:
+                    updates.append((uint64_to_int64(raw_info.perceptual_hash_u64), rel_path))
+                    backfilled_archive += 1
 
             if updates:
                 self.db.update_archive_perceptual_hashes_batch(updates)
@@ -599,18 +638,24 @@ class PhotoLibraryCore:
                 elif is_pixel_hash_supported(ext):
                     nd_self.append((row.item_id, cur_p))
 
-            nd_map = decode_phash_batch([p for _id, p in nd_self]) if nd_self else {}
+            nd_map = (
+                decode_phash_batch([p for _id, p in nd_self], pool=decode_pool) if nd_self else {}
+            )
             nd_updates: list[tuple[int | None, str, str]] = []
             for item_id, cur_p in nd_self:
                 res = nd_map[cur_p]
                 if isinstance(res, DecodedPhashInfo):
                     nd_updates.append((uint64_to_int64(res.perceptual_hash_u64), now, item_id))
+            nd_raw_map = (
+                extract_raw_previews_and_phashes_batch(
+                    [p for _id, p in nd_raw], exiftool=self.exiftool
+                )
+                if nd_raw
+                else {}
+            )
             for item_id, cur_p in nd_raw:
-                try:
-                    raw_info = extract_raw_preview_and_phash(cur_p, exiftool=self.exiftool)
-                except VolumeIOError:
-                    raise
-                except CorruptedImageError:
+                raw_info = nd_raw_map[cur_p]
+                if isinstance(raw_info, Exception):
                     # index_archive stays read-only; Stage 5b/6b isolates NEEDS_DATE.
                     continue
                 if raw_info is not None:
